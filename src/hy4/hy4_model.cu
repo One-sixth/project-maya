@@ -2349,6 +2349,12 @@ struct Model::Impl {
         return kv_fmt == kv::KvFmt::F16 ? (size_t) g.kv_row() * 2 : kv::kv_row_bytes(kv_fmt, g.kv_lora, g.rope);
     }
     bool kv_8bit() const { return kv_fmt == kv::KvFmt::Q8; }   // legacy q8 flag (F16 / Q8 unchanged)
+    // Indexer pooled keys / value|gate ring width.  Q8 latent has always kept these in F16 (kv_8bit()), so that
+    // path stays byte-for-byte.  HY4_IX_F16=1 opts every latent format (F16 / nvfp4 / rq4) into F16 indexer rows
+    // too.  This is a SEPARATE decision from kv_8bit(): all indexer kernels and pool_b() take ix_f16(), while
+    // latent dequant keeps kv_8bit().  Never drive the indexer off kv_fmt directly (its rows are not latent rows).
+    bool ix_f16_ = false;
+    bool ix_f16() const { return kv_8bit() || ix_f16_; }
     static kv::KvFmt kv_fmt_of(int kv_opt) {
         return kv_opt == 1 ? kv::KvFmt::Q8 : kv_opt == 2 ? kv::KvFmt::NVFP4
              : kv_opt == 3 ? kv::KvFmt::RQ4 : kv::KvFmt::F16;
@@ -2674,14 +2680,16 @@ struct Model::Impl {
         return e && *e && std::atoi(e) != 0;
     }
     // (the indexer's pooled keys and its value | gate ring: 2B a value with Q8 rows, else 4B)
-    size_t pool_b() const { return kv_8bit() ? 2 : 4; }
+    size_t pool_b() const { return ix_f16() ? 2 : 4; }
     // (every compressed row format's kernels take a latent of 512 + 64 values)
     bool kv_fmt_rows() const { return g.kv_lora == 512 && g.rope == 64; }
     // every layer's caches at this context, in GB, in the given row format (the plan's INFO line)
     double cache_gb(kv::KvFmt fmt) const {
         const double rb = fmt == kv::KvFmt::F16 ? (double) g.kv_row() * 2
                                                 : (double) kv::kv_row_bytes(fmt, g.kv_lora, g.rope),
-                     pb = (fmt == kv::KvFmt::Q8) ? 2 : 4;
+                     // (indexer width is the runtime ix_f16_ decision, not the latent fmt: default F32 for
+                     //  F16/nvfp4/rq4, F16 for Q8, and F16 for all when HY4_IX_F16=1)
+                     pb = (ix_f16_ || fmt == kv::KvFmt::Q8) ? 2 : 4;
         double b = 0;
         for (int il = 0; il < g.n_layer; ++il)
             b += g.swa[(size_t) il] ? ring * rb
@@ -6251,6 +6259,9 @@ struct Model::Impl {
             lt::set_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str(), "HY4_LT_STORE");
         }
         g = pk.g;
+        // indexer pooled keys / value|gate ring in F16 (2B) instead of F32 (4B).  Q8 latent is F16 regardless.
+        ix_f16_ = false;
+        if (const char* fe = std::getenv("HY4_IX_F16")) ix_f16_ = std::atoi(fe) != 0;
         if (!o.ablate.empty()) {
             float sc = o.ablate_scale;
             std::string what;
@@ -9235,11 +9246,11 @@ struct Model::Impl {
                 k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, s);
                 ok2 = ok2 && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}},
                                       gp.ik, D, T);
-                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, s, kv_8bit());
+                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, s, ix_f16());
                 const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                 if (g1 > g0)
                     k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, s, kv_8bit());
+                               l.pooled, s, ix_f16());
             }
             if (!ok2) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
             return ok2;
@@ -9367,17 +9378,17 @@ struct Model::Impl {
             k::rmsnorm(gp.ik, ix_D, T, ix_D, l.ix_k_norm, g.eps, gp.ik, ix_D, s);
             ok = ok && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * ix_D}, {&l.ix_gate, gp.ivt + ix_D, (size_t) 2 * ix_D}},
                                 gp.ik, ix_D, T, false);
-            k::store_rows(gp.ivt, T, 2 * ix_D, l.ivg, ring, gp.pos, s, kv_8bit());
+            k::store_rows(gp.ivt, T, 2 * ix_D, l.ivg, ring, gp.pos, s, ix_f16());
             const int64_t last = p0 + T - 1, g0 = p0 / ix_KP, g1 = (last + 1) / ix_KP;
             if (g1 > g0)
                 k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), ix_KP, ix_D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                           l.pooled, s, kv_8bit());
+                           l.pooled, s, ix_f16());
             if (!ix_proj_grouped)
                 ok = ok && mm(gp, l.ix_proj, gp.xa, E, T, gp.wt, ix_IH, 1.0f / std::sqrt((float) ix_D * ix_IH));
-            const bool gemm_ix = ix_gemm != 0 && p0 + T > (int64_t) ix_gemm_from && (ix_gemm == 16 || !kv_8bit()) &&
-                                 (kv_8bit() || ix_gemm == 32 || (size_t) (last / ix_KP + 1) * ix_D <= gp.wband_n);
+            const bool gemm_ix = ix_gemm != 0 && p0 + T > (int64_t) ix_gemm_from && (ix_gemm == 16 || !ix_f16()) &&
+                                 (ix_f16() || ix_gemm == 32 || (size_t) (last / ix_KP + 1) * ix_D <= gp.wband_n);
             const uint16_t* pk16 = (const uint16_t*) l.pooled;
-            if (gemm_ix && ix_gemm == 16 && !kv_8bit()) {
+            if (gemm_ix && ix_gemm == 16 && !ix_f16()) {
                 k::to_f16(l.pooled, ix_D, (int) (last / ix_KP), ix_D, gp.wband, ix_D, s);
                 pk16 = gp.wband;
             }
@@ -9397,7 +9408,7 @@ struct Model::Impl {
                                              ix_score_gemm(l, gp, t0, ts, n_pool, ix_npool_ld, pk16);
                         if (!by_gemm)
                             k::ix_score(gp.iq + (size_t) t0 * ix_IH * ix_D, gp.wt + (size_t) t0 * ix_IH, ts, ix_IH,
-                                        ix_D, l.pooled, gp.pos + t0, ix_KP, n_pool, gp.score, ix_npool_ld, s, kv_8bit(),
+                                        ix_D, l.pooled, gp.pos + t0, ix_KP, n_pool, gp.score, ix_npool_ld, s, ix_f16(),
                                         ix_top);
                         k::ix_select(gp.score, ix_npool_ld, ts, gp.pos + t0, ix_KP, ix_top,
                                      gp.keys + (size_t) t0 * ix_maxk, ix_maxk, gp.knk + t0, s);
@@ -9426,7 +9437,7 @@ struct Model::Impl {
                                          ix_score_gemm(l, gp, t0, ts, n_pool, ix_npool_ld, pk16);
                     if (!by_gemm)
                         k::ix_score(gp.iq + (size_t) t0 * ix_IH * ix_D, gp.wt + (size_t) t0 * ix_IH, ts, ix_IH, ix_D,
-                                    l.pooled, gp.pos + t0, ix_KP, n_pool, gp.score, ix_npool_ld, s, kv_8bit(), ix_top);
+                                    l.pooled, gp.pos + t0, ix_KP, n_pool, gp.score, ix_npool_ld, s, ix_f16(), ix_top);
                     k::ix_select(gp.score, ix_npool_ld, ts, gp.pos + t0, ix_KP, ix_top, gp.keys + (size_t) t0 * ix_maxk,
                                  ix_maxk, gp.knk + t0, s);
                     k::ix_pack(gp.keys + (size_t) t0 * ix_maxk, ix_maxk, ts, gp.pos + t0, ix_KP, ix_top,
@@ -9602,9 +9613,9 @@ struct Model::Impl {
                 bkv.p[b] = sc.kv;
                 if (!cap_b && l.res > 0 && sc.hi > l.res) any_wrapped = true;
             }
-            k::store_rows(gp.ivt, T, 2 * D, nullptr, ring, gp.pos, s, kv_8bit(), &bivg);
+            k::store_rows(gp.ivt, T, 2 * D, nullptr, ring, gp.pos, s, ix_f16(), &bivg);
             k::ix_pool_dev_batch(bivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, bpool, s,
-                                 kv_8bit());
+                                 ix_f16());
             if (all_ix_all && !any_wrapped) {
                 k::pos_plus1(gp.pos, T, gp.knk, s);
                 k::attention(gp.qcat, T, H, KL, R, nullptr, 0, nullptr, 0, nullptr, gp.knk, maxk, scale, l.sinks,
@@ -9616,7 +9627,7 @@ struct Model::Impl {
                     const int64_t pb = batch_slots[b].pos;
                     k::ix_score(gp.iq + (size_t) b * IH * D, gp.wt + (size_t) b * IH, 1, IH, D, sc.pooled,
                                 gp.pos + b, KP, cap_b ? cap_npool : (int) (pb / KP), gp.score + (size_t) b * npool_ld,
-                                npool_ld, s, kv_8bit(), top);
+                                npool_ld, s, ix_f16(), top);
                 }
                 k::ix_select(gp.score, npool_ld, T, gp.pos, KP, top, gp.keys, maxk, gp.knk, s);
                 k::attention(gp.qcat, T, H, KL, R, nullptr, 0, gp.keys, maxk, nullptr, gp.knk, maxk, scale, l.sinks,
@@ -9637,7 +9648,7 @@ struct Model::Impl {
                         if (!ix_all_b)
                             k::ix_score(gp.iq + (size_t) b * IH * D, gp.wt + (size_t) b * IH, 1, IH, D, sc.pooled,
                                         gp.pos + b, KP, cap_b ? cap_npool : (int) (pb / KP), gp.score, npool_ld,
-                                        s, kv_8bit(), top);
+                                        s, ix_f16(), top);
                         k::ix_select(gp.score, npool_ld, 1, gp.pos + b, KP, top, gp.keys + (size_t) b * maxk, maxk,
                                      gp.knk + b, s);
                         if (wrapped_b) {
@@ -9687,30 +9698,30 @@ struct Model::Impl {
                                     gp.ik, D, T, ik_pre);
                 dbg("indexer_gate", l.il, gp, gp.ivt, T, 2 * D, D, D);
                 dbg("indexer_q", l.il, gp, gp.iq, T, (size_t) IH * D);
-                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, kv_8bit());
+                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, ix_f16());
                 // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
                 const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                 if ((t_tp_cap || hs_capturing) && T <= W)
                     k::ix_pool_dev(l.ivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, l.pooled, si,
-                                   kv_8bit());
+                                   ix_f16());
                 else if (g1 > g0)
                     k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, si, kv_8bit());
+                               l.pooled, si, ix_f16());
                 if (!ix_all && !ix_proj_grouped) {
                     ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
                     dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
                 }
-                if (!kv_8bit()) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
+                if (!ix_f16()) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
                 part(gp, "attn: the indexer's projections and pools", T);
             }
             const int64_t last = p0 + T - 1;
             // the prompt path's scores as GEMMs past ix_gemm_from (ix_score_gemm): the pooled keys in F16 for them -
             // an 8-bit cache's are, an F32 cache's rounded into wband once a call (the pools the chunk sees)
             const bool gemm = !split_ov_done && !ix_all && ix_gemm != 0 && T > W && p0 + T > (int64_t) ix_gemm_from &&
-                              (ix_gemm == 16 || !kv_8bit()) &&
-                              (kv_8bit() || ix_gemm == 32 || (size_t) (last / KP + 1) * D <= gp.wband_n);
+                              (ix_gemm == 16 || !ix_f16()) &&
+                              (ix_f16() || ix_gemm == 32 || (size_t) (last / KP + 1) * D <= gp.wband_n);
             const uint16_t* pk16 = (const uint16_t*) l.pooled;
-            if (gemm && ix_gemm == 16 && !kv_8bit()) {
+            if (gemm && ix_gemm == 16 && !ix_f16()) {
                 k::to_f16(l.pooled, D, (int) (last / KP), D, gp.wband, D, s);
                 pk16 = gp.wband;
             }
@@ -9743,7 +9754,7 @@ struct Model::Impl {
                         cudaStreamSynchronize(s);
                     };
                     k::ix_score(gp.iq + (size_t) t0 * IH * D, gp.wt + (size_t) t0 * IH, ts, IH, D, l.pooled,
-                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, s, kv_8bit());
+                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, s, ix_f16());
                     picks(b, nb);
                     ix_score_gemm(l, gp, t0, ts, n_pool, npool_ld, pk16);
                     picks(a, na);
@@ -9764,10 +9775,10 @@ struct Model::Impl {
                 // (AMD RDNA 3 / 4, the prompt path past ix_gemm_from: the scores on the matrix cores - HY4_IX_WMMA=0 off)
                 const bool by_wmma = !by_gemm && T > W && p0 + t0 >= (int64_t) ix_gemm_from &&
                                      k::ix_score_wmma(gp.iq + (size_t) t0 * IH * D, gp.wt + (size_t) t0 * IH, ts, IH, D,
-                                                      l.pooled, gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_8bit());
+                                                      l.pooled, gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, ix_f16());
                 if (!by_gemm && !by_wmma)
                     k::ix_score(gp.iq + (size_t) t0 * IH * D, gp.wt + (size_t) t0 * IH, ts, IH, D, l.pooled,
-                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_8bit(), ix_check ? 0 : top);
+                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, ix_f16(), ix_check ? 0 : top);
                 k::ix_select(gp.score, npool_ld, ts, gp.pos + t0, KP, top, gp.keys + (size_t) t0 * maxk, maxk,
                              gp.knk + t0, si);
             };
@@ -20613,7 +20624,12 @@ std::string Model::slot_identity_for(bool ablated) const {
                      std::string(kv::fmt_name(I.kv_fmt)) +
                      (I.kv_fmt == kv::KvFmt::F16 || I.kv_fmt == kv::KvFmt::Q8 ? "" : "#" + std::to_string((int) I.kv_fmt)) +
                      " swa=" + std::to_string(I.g.n_swa) + " ix=" +
-                     std::to_string(I.g.ix_dim) + "/" + std::to_string(I.g.ix_kpool) + " mtp=" + (I.M.mtp ? "1" : "0");
+                     std::to_string(I.g.ix_dim) + "/" + std::to_string(I.g.ix_kpool) +
+                     // (indexer width: default matches the latent rule (Q8=F16, else F32) -> no tag, byte-for-byte;
+                     //  HY4_IX_F16=1 on a non-Q8 latent makes ix_f16() exceed kv_8bit() -> tag, so stale
+                     //  F32-indexer caches cannot be hit at the new 2B row width)
+                     (I.ix_f16() && !I.kv_8bit() ? "#i16" : std::string()) +
+                     " mtp=" + (I.M.mtp ? "1" : "0");
     std::vector<std::pair<std::string, uintmax_t>> files;
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(I.pk.dir, ec))
