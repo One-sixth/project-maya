@@ -3335,6 +3335,24 @@ the last bits of every answer, slots on or off: the test says so and claims the 
 
 The log says what happened (`hy4 slots: saved / took back / wrote ...`, the server's `[maya] sessions: ...`).
 
+### Cross-request KV prefix store (opt-in, default off)
+
+`MAYA_HY4_KV_STORE=1` turns on a cross-request SQLite prefix tree of 16K-aligned checkpoints (content-addressed XXH3 `.seg`/`.aux` shards + `index.db`, per-slot `BoundaryWriter`).  With the env off there is no allocation, no file, no row copy, and the engine's behavior is byte-identical.  The cache identity is `base + ablate + cvec + lora + swatail` in that fixed order; inactive features emit no bytes, so mainline `--ablate` composes with the store without changing the untagged identity.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_HY4_KV_STORE` | off | `1`: enable the cross-request KV prefix tree |
+| `MAYA_HY4_KV_STORE_DIR` | `<pack>/kv-store` | cache root (`index.db`, `segments/`, `aux/`, `ckpt/`); a process-lifetime `<abs_root>.engine.lock` keeps one engine per root |
+| `MAYA_HY4_KV_NOLOCK` | off | nonzero: skip the advisory directory lock |
+| `MAYA_HY4_KV_STORE_GB` | 30 | disk cap in GB (SQLite `evict` is the sole authority; missing `index.db` expires the whole directory) |
+| `MAYA_HY4_KV_RAM_GB` | 0 | RAM read-cache for materialized segments in GB (`0`: off) |
+| `MAYA_HY4_KV_SEG_TOK` | 16384 | checkpoint/block alignment in tokens (must be a multiple of `ix_kpool`) |
+| `MAYA_HY4_KV_WRITE_THREADS` | 4 | parallel shard writes per save |
+| `MAYA_HY4_KV_TOUCH` | on | `0`: do not refresh SQLite `last_used` on a catalog hit |
+| `MAYA_HY4_WEAK_PRUNE` | on | `0`: keep RAM weak points past a forward's `pos0` (their rows were overwritten; keep on for multi-session) |
+| `MAYA_HY4_WEAK_KEEP` | 16 | per-slot RAM weak points kept |
+| `HY4_KV_RAM_DBG` | off | nonzero: log the RAM segment cache's hit/miss stats on a restore |
+
 ## Inkling-2-Small
 
 thinkingmachines' [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) on

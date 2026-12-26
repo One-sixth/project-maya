@@ -11,14 +11,106 @@
 // over F16 weight bands, ds4_iq's expert sets); each token sees what the GGUF's reference graph (hy_v4_flash) gives it.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hy4_vision.hpp"
+#include "hy4_kv_store.hpp"
 
 namespace hy4 {
+
+// (B3b) Pure admit primitives.  Host-side and CUDA-free so the candidate rules can be
+// unit-tested without a model; hy4_main.cpp's admit_prefix() is the only runtime caller.
+// In particular SQLite's `kv_ckpt.parent` is NOT an input here: it is a disk ledger for
+// eviction / GC / touch only and never answers "how much of this request is a hit".
+namespace admit {
+
+struct PicRef {
+    int64_t start = 0;   // position of the picture's first image token
+    uint64_t hash = 0;   // FNV-1a of its size and pixels
+};
+
+// The longest strict token prefix of `cand` in `ids`, clamped back to the start of the
+// first picture present on only one side (the old serve()/Slots::take scan).  A prompt's
+// last token is always read again, so the ceiling is n_ids - 1: equal-length sequences
+// are deliberately NOT a prefix.
+inline size_t prefix_with_pics(const int32_t* ids, size_t n_ids,
+                               const int32_t* cand, size_t n_cand,
+                               const std::vector<PicRef>& want,
+                               const std::vector<PicRef>& have) {
+    if (n_ids == 0 || n_cand == 0) return 0;
+    const size_t lim = std::min(n_cand, n_ids - 1);
+    size_t c = 0;
+    while (c < lim && ids[c] == cand[c]) ++c;
+    for (const PicRef& q : have)
+        if (q.start >= 0 && (size_t) q.start < c &&
+            std::none_of(want.begin(), want.end(), [&](const PicRef& x) {
+                return x.start == q.start && x.hash == q.hash; }))
+            c = (size_t) q.start;
+    for (const PicRef& x : want)
+        if (x.start >= 0 && (size_t) x.start < c &&
+            std::none_of(have.begin(), have.end(), [&](const PicRef& q) {
+                return q.start == x.start && q.hash == x.hash; }))
+            c = (size_t) x.start;
+    return c;
+}
+
+struct CatalogCandidate {
+    std::string rid;
+    std::vector<int32_t> tokens;
+    std::vector<PicRef> pics;
+};
+struct CatalogChoice {
+    int index = -1;   // -1: no admissible checkpoint
+    size_t len = 0;
+};
+
+// Ranked form used by admit: longest admissible checkpoint first, ties keep
+// the first candidate.  A failed materialize can then fall through to the next
+// candidate instead of leaving a bad/short-lived checkpoint shadowing a good
+// shorter prefix and forcing a full prefill.
+inline std::vector<size_t> pick_catalog_ranked(const int32_t* ids, size_t n_ids,
+                                               const std::vector<PicRef>& want,
+                                               const std::vector<CatalogCandidate>& cands) {
+    std::vector<std::pair<size_t, size_t>> ok;
+    ok.reserve(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) {
+        const CatalogCandidate& c = cands[i];
+        if (c.tokens.empty() || c.tokens.size() >= n_ids) continue;
+        const size_t m = prefix_with_pics(ids, n_ids, c.tokens.data(), c.tokens.size(), want, c.pics);
+        if (m != c.tokens.size()) continue;   // ring_holds: resume only at the ckpt's end
+        ok.emplace_back(m, i);
+    }
+    std::stable_sort(ok.begin(), ok.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    std::vector<size_t> out;
+    out.reserve(ok.size());
+    for (const auto& x : ok) out.push_back(x.second);
+    return out;
+}
+
+
+// Pick the longest disk checkpoint that is a strict, picture-clamped token prefix and
+// ends exactly at the shared point.  `match == tokens.size()` is the ring_holds rule:
+// kv_store_save writes only at a 16K boundary, with a ring window that makes that end
+// resumable, so no earlier position inside a checkpoint can be resumed without a copy.
+// Ties keep the first (deterministic); SQLite parent is never consulted.
+inline CatalogChoice pick_catalog(const int32_t* ids, size_t n_ids,
+                                  const std::vector<PicRef>& want,
+                                  const std::vector<CatalogCandidate>& cands) {
+    const auto ranked = pick_catalog_ranked(ids, n_ids, want, cands);
+    if (ranked.empty()) return CatalogChoice{};
+    const size_t i = ranked.front();
+    return CatalogChoice{(int) i, cands[i].tokens.size()};
+}
+
+}  // namespace admit
+
 
 struct Options {
     std::string pack;
@@ -215,6 +307,35 @@ public:
     std::string slot_identity() const;
     /// Slot identity for an explicit ablated flag (slots saved under ablate=0 and ablate=1 never match each other).
     std::string slot_identity_for(bool ablated) const;
+    /// (MAYA_HY4_KV_STORE, opt-in default off) cross-request KV prefix tree.  Everything
+    /// below is inert when the env is off: no allocation, no file, no row copy.
+    /// The narrow adapter surface (expect/identity, save(blobs,parent_rid),
+    /// load_catalog()/materialize(), touch()/reserve_cap()/gc()) is kept here so a
+    /// future generic prefix-store backend can replace hy4_kv_store.hpp without
+    /// touching Layer/Gpu or the engine's admit/BoundaryWriter logic.
+    static bool kv_store_enabled();
+    kv_codec::Hy4Expect kv_store_expect() const;
+    bool kv_store_prepare_block(const std::vector<int32_t>& tokens,
+                                const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                                const kv_codec::Hy4Expect& ex, size_t block,
+                                kv_store::Blobs& blobs, std::string& err);
+    bool kv_store_save_block(const std::string& root, const std::vector<int32_t>& tokens,
+                             const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                             const kv_codec::Hy4Expect& ex, const std::string& parent_rid,
+                             size_t block, std::string& err, std::string* rid_out = nullptr);
+    bool kv_store_save(const std::string& root, const std::vector<int32_t>& tokens,
+                       const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                       const kv_codec::Hy4Expect& ex, std::string& err,
+                       std::string* rid_out = nullptr);
+    bool kv_store_restore(const std::string& root, const std::string& rid,
+                          const kv_codec::Hy4Expect& ex, std::string& err,
+                          const std::vector<kv_store::CatalogEntry>* catalog = nullptr);
+    /// RAM weak (latent-only) checkpoints: tokens/pics/tag metadata pointing at rows
+    /// the live rings still hold.  No row bytes are copied.
+    void weak_capture(const std::vector<int32_t>& tokens,
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish);
+    size_t weak_admit(const int32_t* ids, size_t n_ids,
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics);
     /// Refusal ablation per conversation (Options::ablate): ablate_loaded() whether a direction is loaded;
     /// set_ablate(on) switches the bound conversation's passes; ablating() returns the bound conversation's setting.
     bool ablate_loaded() const;

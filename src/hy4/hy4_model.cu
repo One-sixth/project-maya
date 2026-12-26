@@ -1497,6 +1497,7 @@ struct Model::Impl {
         mtp_done = s;   // (hring holds the row before the point only: the MTP block's rows below it are left as they
                         //  are, as a rewind leaves the states written over before it)
         mtp_apos = -1;  // (no MTP anchor across a restore)
+        weak_after_restore(s);
         return s;
     }
     std::unique_ptr<Vision> vis;         // the vision tower (Options::vision)
@@ -1582,6 +1583,53 @@ struct Model::Impl {
         uint16_t* hrows = nullptr;       // (tiered) rows in pinned host
         int64_t hi = 0;                  // (tiered) one past the highest position stored
     };
+    // ---- (MAYA_HY4_KV_STORE opt-in) per-slot RAM weak ("latent-only") checkpoints ----
+    // A weak point copies no latent row - only tokens / pics / (slot, epoch) / control tag /
+    // ring descriptor - so taking one at each 16K boundary, prompt boundary and finish tail
+    // is cheap.  `weak_safe_from_` is the lowest position whose hring row is known written:
+    // a store/snap restore writes only the single row before its own start, so an earlier
+    // weak hit must be refused.  All queues are inert when the store env is off.
+    struct WeakCkpt {
+        int64_t at = 0, ring_lo = 0, keep = 0;
+        uint64_t epoch = 0, hash = 0;
+        std::string ctrl_tag;
+        std::vector<int> tokens;
+        std::vector<std::pair<int64_t, uint64_t>> pics;
+    };
+    std::vector<std::vector<WeakCkpt>> weak_by_slot_;
+    std::vector<uint64_t> weak_epoch_;
+    std::vector<int64_t> weak_safe_from_;
+    void weak_slots() {
+        if (weak_by_slot_.size() != (size_t) n_seq_) weak_by_slot_.assign((size_t) n_seq_, {});
+        if (weak_epoch_.size() != (size_t) n_seq_) weak_epoch_.assign((size_t) n_seq_, 1);
+        if (weak_safe_from_.size() != (size_t) n_seq_) weak_safe_from_.assign((size_t) n_seq_, 0);
+    }
+    void weak_after_restore(int64_t at) {
+        if (!Model::kv_store_enabled()) return;
+        weak_slots();
+        const int s = std::max(0, std::min(cur_, n_seq_ - 1));
+        ++weak_epoch_[(size_t) s];
+        weak_safe_from_[(size_t) s] = at;
+    }
+    void weak_invalidate_slot(int s) {
+        if (!Model::kv_store_enabled() || s < 0 || s >= (int) weak_by_slot_.size()) return;
+        weak_by_slot_[(size_t) s].clear();
+        ++weak_epoch_[(size_t) s];
+        weak_safe_from_[(size_t) s] = 0;
+    }
+    void weak_prune_at_slot(int s, int64_t pos0) {
+        if (!Model::kv_store_enabled()) return;
+        const char* v = std::getenv("MAYA_HY4_WEAK_PRUNE");
+        if (v && *v && *v == '0') return;
+        if (s < 0 || s >= (int) weak_by_slot_.size()) return;
+        std::vector<WeakCkpt>& q = weak_by_slot_[(size_t) s];
+        if (q.empty()) return;
+        q.erase(std::remove_if(q.begin(), q.end(),
+                               [&](const WeakCkpt& w) { return w.at > pos0; }),
+                q.end());
+    }
+    void weak_prune_at(int64_t pos0) { weak_prune_at_slot(cur_, pos0); }
+
     struct SessionState {
         std::vector<SessionCache> caches;   // parallel to cache_layers_
         float* hring = nullptr;             // the trunk's final-state ring (MTP/draft input)
@@ -20660,6 +20708,13 @@ constexpr uint64_t kHy4SlotMagic = 0x31544f4c53345948ull;   // "HY4SLOT1"
 
 int64_t Model::ring_rows() const { return m->ring; }
 
+// (M4 tag contract) current slot's control-tag suffix relative to slot_identity_for(false).
+// cvec/lora/swatail are reserved and emit no bytes until their blocks are ported.
+static std::string kv_store_ctrl_tag(const Model& m) {
+    const std::string base = m.slot_identity_for(false);
+    return kv_codec::ablate_tag_of(base, m.slot_identity());
+}
+
 std::string Model::slot_identity_for(bool ablated) const {
     const Impl& I = *m;
     std::string id = std::string("maya-hy4-session-1 engine=") + MAYA_VERSION + " layers=" + std::to_string(I.g.n_layer) +
@@ -20709,6 +20764,7 @@ void Model::set_ablate(bool on) {
     if (I.abl_on[(size_t) sq] != v) {
         I.abl_on[(size_t) sq] = v;
         snap_drop(I.snaps, 0);
+        I.weak_invalidate_slot(sq);   // (M4) ablate tag is part of the cache identity
     }
 }
 bool Model::ablating() const { return m->ablating(); }
@@ -21046,6 +21102,9 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     for (int i = 0; i < I.df.n; ++i)
         if ((size_t) i >= I.df.slot_remote.size() || !I.df.slot_remote[(size_t) i]) { has_local_dfly = true; break; }
     if (hy4::slot_load_needs_ext_rebind(I.df.on, I.df.tp_shadow, has_local_dfly)) I.ext_rebind();
+    I.df.snap_p0 = -1;
+    I.df.snap_T = 0;
+    I.weak_after_restore((int64_t) N);
     return true;
 }
 
@@ -21098,6 +21157,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     }
     m->ring_lo = ring_lo_at(pos0, m->ring_lo, m->end, m->ring);   // (#1091)
     snap_drop(m->snaps, pos0);   // (restore points past pos0 are another sequence's)
+    m->weak_prune_at(pos0);      // (MAYA_HY4_WEAK_PRUNE: drop weak points past pos0)
     m->tokens.resize((size_t) pos0);
     // (the MTP cache's rows from pos0 on are the drafts' own - but the row at pos0 when this is the token the last
     //  drafts started from, there: that one is the model's)
@@ -21211,6 +21271,7 @@ bool Model::forward_batch(const BatchSlot* slots, int n, float* logits_out, std:
         const int64_t pos = slots[b].pos;
         S.ring_lo = ring_lo_at(pos, S.ring_lo, S.end, m->ring);
         snap_drop(S.snaps, pos);
+        m->weak_prune_at_slot((int) slots[b].seq, pos);
         S.tokens.resize((size_t) pos);
         S.tokens.push_back(slots[b].tok);
         S.mtp_done = std::min(S.mtp_done, pos);
@@ -21454,5 +21515,786 @@ const Stats& Model::stats() const { return m->st; }
 std::vector<std::string> Model::info_lines() const { return m->info; }
 std::vector<std::string> Model::vram_lines() const { return m->vram_lines(); }
 std::string Model::room_report() const { return m->room_out; }
+
+// ---- M4: cross-request SQLite KV prefix tree (MAYA_HY4_KV_STORE, opt-in default off) ----
+// Narrow adapter surface: expect()/identity, save(blobs,parent_rid), load_catalog()/materialize(),
+// touch()/reserve_cap()/gc().  No generic-store concept reaches Layer/Gpu.
+bool Model::kv_store_enabled() {
+    const char* v = std::getenv("MAYA_HY4_KV_STORE");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+kv_codec::Hy4Expect Model::kv_store_expect() const {
+    const Impl& I = *m;
+    kv_codec::Hy4Expect ex;
+    ex.identity = slot_identity();
+    // ex.identity = base + combined control tag (base + ablate + cvec + lora + swatail).
+    // slot_identity() already carries the mainline ablate segment; the other segments
+    // are reserved and emit no bytes until their blocks are ported.
+    ex.n_layer = (uint32_t) I.g.n_layer;
+    ex.kv_lora = (uint32_t) I.g.kv_lora;
+    ex.rope = (uint32_t) I.g.rope;
+    ex.ix_dim = (uint32_t) I.g.ix_dim;
+    ex.ix_kpool = (uint32_t) I.g.ix_kpool;
+    ex.n_swa = (uint32_t) I.g.n_swa;
+    ex.max_ctx = (uint32_t) I.o.max_ctx;
+    ex.kv_fmt = (uint32_t) I.kv_fmt;
+    ex.kv_rb = I.kv_rb();
+    ex.pool_b = I.pool_b();
+    ex.ring = (size_t) I.ring;
+    ex.hring_bytes = (size_t) I.g.n_embd * sizeof(float);
+    ex.format_version = 1;
+    return ex;
+}
+
+bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
+                                   const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                                   const kv_codec::Hy4Expect& ex, size_t block,
+                                   kv_store::Blobs& blobs, std::string& err) {
+    (void) pics;
+    err.clear();
+    blobs.clear();
+    if (!kv_store_enabled()) {
+        err = "hy4 kv store is off (set MAYA_HY4_KV_STORE=1)";
+        return false;
+    }
+    Impl& I = *m;
+    const size_t seg_tok = kv_store::segment_tokens_from_env();
+    const int64_t n = (int64_t) tokens.size();
+    if (seg_tok == 0 || n <= 0 || n > I.end || (size_t) n % seg_tok != 0) {
+        err = "kv store snapshot must be a 16K-aligned prefix of the live conversation";
+        return false;
+    }
+    if ((int64_t) I.tokens.size() < n ||
+        !std::equal(tokens.begin(), tokens.end(), I.tokens.begin())) {
+        err = "the tokens are not the caches' own";
+        return false;
+    }
+    if (!kv_codec::identity_matches(ex.identity, slot_identity_for(false)) ||
+        !kv_codec::ctrl_tag_matches(ex.identity, slot_identity_for(false), kv_store_ctrl_tag(*this)) || ex.kv_rb != I.kv_rb() || ex.pool_b != I.pool_b() ||
+        ex.ix_dim != (uint32_t) I.g.ix_dim || ex.ix_kpool != (uint32_t) I.g.ix_kpool ||
+        ex.kv_fmt != (uint32_t) I.kv_fmt ||
+        ex.hring_bytes != (size_t) I.g.n_embd * sizeof(float)) {
+        err = "kv store expect does not match this engine";
+        return false;
+    }
+    if (block != (size_t) (n / (int64_t) seg_tok) - 1) {
+        err = "kv store incremental save only appends the last block";
+        return false;
+    }
+    const int64_t b0 = (int64_t) block * (int64_t) seg_tok;
+    const int64_t R = I.ring;
+    const int64_t lo = std::max(I.ring_lo, I.end - R);
+    const int64_t back = std::max<int64_t>(I.g.n_swa, I.g.ix_kpool) - 1;
+    const int64_t keep = std::min({n, R, n - std::max<int64_t>(lo, 0)});
+    if (keep < std::min(n, back + 1)) {
+        err = "the rings no longer hold the window before the conversation's end";
+        return false;
+    }
+    const size_t kvb = I.kv_rb(), pb = I.pool_b();
+    const size_t D = (size_t) I.g.ix_dim, kp = (size_t) I.g.ix_kpool;
+    if (kp == 0 || seg_tok % kp != 0) {
+        err = "kv store: segment size is not a multiple of ix_kpool";
+        return false;
+    }
+    const size_t pool_rb = D * pb, ivg_rb = 2 * D * pb;
+    const size_t hrb = (size_t) I.g.n_embd * sizeof(float);
+
+    struct LBuf {
+        const Layer* l = nullptr;
+        bool swa = false;
+        std::vector<uint8_t> lat, pool, ivg, swa_buf;   // sync path storage
+    };
+    std::vector<LBuf> lb;
+    lb.reserve((size_t) I.g.n_layer + (I.M.mtp ? 1 : 0));
+    bool ok = true;
+
+    // Copy a KV region to `dst`.  Sync path: dst is a freshly-resized std::vector.
+    // Async path: dst is arena+off, copy enqueued on the layer's writing stream `s`.
+    auto copy_rows = [&](const void* dev, size_t rb, int64_t p0, int64_t cnt, int64_t ring,
+                         uint8_t* dst, std::vector<uint8_t>* dst_vec, cudaStream_t s) {
+        if (dst_vec) dst_vec->resize((size_t) std::max<int64_t>(cnt, 0) * rb);
+        if (!dst && dst_vec) dst = dst_vec->data();
+        if (!ok || cnt <= 0) return;
+        const uint8_t* d = static_cast<const uint8_t*>(dev);
+        if (!ring) {
+            if (cudaMemcpy(dst, d + (size_t) p0 * rb, (size_t) cnt * rb,
+                           cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+        } else {
+            const int64_t ss = p0 % ring, a = std::min(cnt, ring - ss);
+            if (cudaMemcpy(dst, d + (size_t) ss * rb, (size_t) a * rb,
+                           cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+            if (cnt > a && ok &&
+                cudaMemcpy(dst + (size_t) a * rb, d, (size_t) (cnt - a) * rb,
+                           cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+        }
+    };
+
+    // Tiered rows (KV streaming / spill) are read from the pinned host rows or
+    // the spill file, exactly like slot_save's host_rows, but only [b0, n).
+    auto host_rows = [&](const Layer& l, uint8_t* dst) {
+        if (!ok) return;
+        // (C2 P1) l.hrows is written by the GPU on G[l.gpu].s (kv_mirror); the removed
+        // global barrier used to drain it before this host-side memcpy.  drain just
+        // this layer's write stream so a tiered SplitPipe prefill cannot read stale
+        // host rows.  No-op when sync path already drained everything.
+        const uint8_t* base = (const uint8_t*) l.hrows;
+        if (!l.hidx) {
+            std::memcpy(dst, base + (size_t) b0 * kvb, (size_t) (n - b0) * kvb);
+            return;
+        }
+        if (l.hres <= 0) { ok = false; return; }
+        const int64_t H = l.hres;
+        const int64_t done = I.sp_done[(size_t) l.region];
+        const int64_t valid = l.mtp ? std::min<int64_t>(I.mtp_done, n) : n;
+        if (valid < n) {
+            const int64_t z = std::max(b0, valid);
+            if (z < n) std::memset(dst + (size_t) (z - b0) * kvb, 0,
+                                   (size_t) (n - z) * kvb);
+        }
+        std::vector<int> ht((size_t) H);
+        if (cudaMemcpy(ht.data(), l.htag, sizeof(int) * (size_t) H,
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = false;
+            return;
+        }
+        std::lock_guard<std::mutex> lk(I.sp_mu);
+        for (int64_t p = b0; p < valid && ok;) {
+            const bool here = ht[(size_t) (p % H)] == (int) p;
+            int64_t k = 1;
+            while (p + k < valid && (p + k) % 64 != 0 &&
+                   (ht[(size_t) ((p + k) % H)] == (int) (p + k)) == here) ++k;
+            if (here) {
+                std::memcpy(dst + (size_t) (p - b0) * kvb,
+                            base + (size_t) (p % H) * kvb, (size_t) k * kvb);
+            } else if (p + k <= done) {
+                ok = I.sp_file.read(dst + (size_t) (p - b0) * kvb,
+                                    (size_t) k * kvb, I.sp_off(l.region, p));
+            } else {
+                ok = false;
+            }
+            p += k;
+        }
+    };
+
+    auto add_layer = [&](const Layer& l) {
+        cudaSetDevice(I.G[(size_t) l.gpu].dev);
+        cudaStream_t s = I.G[(size_t) l.gpu].s;   // KV write stream for this layer's GPU
+        LBuf b;
+        b.l = &l;
+        b.swa = l.swa;
+        if (!l.swa) {
+            const size_t lat_bytes = (size_t) seg_tok * kvb;
+            const size_t pool_bytes = (size_t) (seg_tok / kp) * pool_rb;
+            const size_t ivg_bytes = (size_t) keep * ivg_rb;
+                if (l.res > 0) { b.lat.resize(lat_bytes); host_rows(l, b.lat.data()); }
+                else copy_rows(l.kv, kvb, b0, (int64_t) seg_tok, 0, nullptr, &b.lat, s);
+                copy_rows(l.pooled, pool_rb, b0 / (int64_t) kp,
+                          (int64_t) (seg_tok / kp), 0, nullptr, &b.pool, s);
+                copy_rows(l.ivg, ivg_rb, n - keep, keep, R, nullptr, &b.ivg, s);
+        } else if (true) {
+            // (perf) mode B writes no SWA tail to disk (see :13150), so gathering the
+            // SWA window here is pure waste: ~203MB of synchronous D2H per 16K boundary
+            // that is discarded at pack time.  Skip the copy entirely when the tail is
+            // not persisted; keep/R checks above still apply to the indexed layers.
+            const size_t swa_bytes = (size_t) keep * kvb;
+                copy_rows(l.kv, kvb, n - keep, keep, l.ring, nullptr, &b.swa_buf, s);
+        }
+        lb.push_back(std::move(b));
+    };
+
+    for (int il = 0; il < I.g.n_layer && ok; ++il)
+        add_layer(I.tp > 1 ? I.TL[0][(size_t) il] : I.L[(size_t) il]);
+    if (I.M.mtp && ok) add_layer(I.M);
+    if (!ok) { err = "kv store: gathering the new block failed"; return false; }
+
+    const kv_codec::SegmentCodec codec;
+    auto add_blob = [&](kv_codec::Kind kind, const kv_codec::LayerViews& v) -> bool {
+        kv_store::Blob b;
+        b.kind = kind;
+        b.block = (uint32_t) block;
+        if (!codec.pack(ex, kind, v, b.bytes, err)) return false;
+        blobs.push_back(std::move(b));
+        return true;
+    };
+
+    kv_codec::LayerViews latv;
+    for (const LBuf& b : lb) {
+        if (!b.swa)
+            latv.lat.push_back({const_cast<uint8_t*>(b.lat.data()), (size_t) seg_tok, kvb,
+                                b.l, b0});
+        else if (true)   // SWA tail persisted on disk
+            latv.swa.push_back({const_cast<uint8_t*>(b.swa_buf.data()), (size_t) keep, kvb,
+                                b.l, n - keep});
+    }
+    if (!add_blob(kv_codec::Kind::Lat, latv)) return false;
+
+    kv_codec::LayerViews poolv;
+    for (const LBuf& b : lb)
+        if (!b.swa)
+            poolv.pool.push_back({const_cast<uint8_t*>(b.pool.data()), (size_t) (seg_tok / kp),
+                                  pool_rb, b.l, b0 / (int64_t) kp});
+    if (!add_blob(kv_codec::Kind::Pool, poolv)) return false;
+
+    kv_codec::LayerViews ivg;
+    for (const LBuf& b : lb)
+        if (!b.swa)
+            ivg.ivg.push_back({const_cast<uint8_t*>(b.ivg.data()), (size_t) keep, ivg_rb,
+                               b.l, n - keep});
+    if (!add_blob(kv_codec::Kind::Ivg, ivg)) return false;
+
+    if (I.hring) {
+        cudaSetDevice(I.G[(size_t) I.head_gpu].dev);
+        std::vector<uint8_t> hr(hrb);
+        copy_rows(I.hring, hrb, n - 1, 1, R, hr.data(), &hr, I.G[(size_t) I.head_gpu].s);
+        if (!ok) { err = "kv store: gathering hring failed"; return false; }
+        kv_codec::LayerViews hv;
+        hv.hring = {hr.data(), 1, hrb, nullptr, n - 1};
+        if (!add_blob(kv_codec::Kind::Hring, hv)) return false;
+    }
+    return true;
+}
+
+bool Model::kv_store_save_block(const std::string& root, const std::vector<int32_t>& tokens,
+                                const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                                const kv_codec::Hy4Expect& ex, const std::string& parent_rid,
+                                size_t block, std::string& err, std::string* rid_out) {
+    err.clear();
+    if (rid_out) rid_out->clear();
+    kv_store::Blobs blobs;
+    if (!kv_store_prepare_block(tokens, pics, ex, block, blobs, err)) return false;
+    kv_index::Db index;
+    std::string ierr;
+    if (!index.open(root, ierr)) { err = "kv store index: " + ierr; return false; }
+    const size_t seg_tok = kv_store::segment_tokens_from_env();
+    if (parent_rid.empty()) {
+        if (block != 0) { err = "kv store incremental save has no parent"; return false; }
+        return kv_store::save(root, ex, tokens, pics, blobs, index, "segments", "aux",
+                              kv_store::write_threads_from_env(), err, rid_out, seg_tok,
+                              kv_store::cap_bytes_from_env(), nullptr);
+    }
+    return kv_store::save_append(root, ex, tokens, pics, blobs, parent_rid, index,
+                                 "segments", "aux", kv_store::write_threads_from_env(), err,
+                                 rid_out, seg_tok, kv_store::cap_bytes_from_env(), nullptr);
+}
+
+bool Model::kv_store_save(const std::string& root, const std::vector<int32_t>& tokens,
+                          const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                          const kv_codec::Hy4Expect& ex, std::string& err,
+                          std::string* rid_out) {
+    err.clear();
+    if (rid_out) rid_out->clear();
+    if (!kv_store_enabled()) {
+        err = "hy4 kv store is off (set MAYA_HY4_KV_STORE=1)";
+        return false;
+    }
+    Impl& I = *m;
+    const size_t seg_tok = kv_store::segment_tokens_from_env();
+    const int64_t n = (int64_t) tokens.size();
+    if (n <= 0 || n > I.end || (size_t) n % seg_tok != 0) {
+        err = "kv store snapshot must be a 16K-aligned prefix of the live conversation";
+        return false;
+    }
+    if ((int64_t) I.tokens.size() < n ||
+        !std::equal(tokens.begin(), tokens.end(), I.tokens.begin())) {
+        err = "the tokens are not the caches' own";
+        return false;
+    }
+    if (!kv_codec::identity_matches(ex.identity, slot_identity_for(false)) ||
+        !kv_codec::ctrl_tag_matches(ex.identity, slot_identity_for(false), kv_store_ctrl_tag(*this)) || ex.kv_rb != I.kv_rb() || ex.pool_b != I.pool_b() ||
+        ex.ix_dim != (uint32_t) I.g.ix_dim || ex.ix_kpool != (uint32_t) I.g.ix_kpool ||
+        ex.kv_fmt != (uint32_t) I.kv_fmt ||
+        ex.hring_bytes != (size_t) I.g.n_embd * sizeof(float)) {
+        err = "kv store expect does not match this engine";
+        return false;
+    }
+    // The same keep clamp slot_save uses: a load must be able to resume at n.
+    const int64_t R = I.ring;
+    const int64_t lo = std::max(I.ring_lo, I.end - R);
+    const int64_t back = std::max<int64_t>(I.g.n_swa, I.g.ix_kpool) - 1;
+    const int64_t keep = std::min({n, R, n - std::max<int64_t>(lo, 0)});
+    if (keep < std::min(n, back + 1)) {
+        err = "the rings no longer hold the window before the conversation's end";
+        return false;
+    }
+
+    // 1. Reuse slot_save's verified readers (pinned rows, spill file, VRAM ring,
+    //    tensor parallel member 0) to gather the whole conversation once.
+    std::vector<int> toks((size_t) n);
+    for (size_t i = 0; i < (size_t) n; ++i) toks[i] = (int) tokens[i];
+    std::vector<uint8_t> session;
+    if (!slot_save(toks, keep, session, err)) return false;
+
+    // 2. Slice its per-layer blocks.  Layout (from slot_save): header, tokens,
+    //    [n_layer + MTP] blocks of {u64 size, payload}, optional hring block,
+    //    trailing magic.  An indexed layer's payload is
+    //    [n][kv_rb] lat | [n/kp][D*pb] pool | [keep][2D*pb] ivg;
+    //    an SWA layer's is [keep][kv_rb] only.
+    size_t cur = 0;
+    auto get64 = [&](uint64_t& v) -> bool {
+        if (cur + 8 > session.size()) return false;
+        std::memcpy(&v, session.data() + cur, 8);
+        cur += 8;
+        return true;
+    };
+    uint64_t magic = 0, idlen = 0, got_n = 0, got_keep = 0, mtp_done = 0;
+    if (!get64(magic) || magic != kHy4SlotMagic || !get64(idlen) || idlen == 0 ||
+        idlen > (1u << 20) || cur + (size_t) idlen + 24 + 4 * (size_t) n > session.size()) {
+        err = "kv store: slot_save produced an unreadable header";
+        return false;
+    }
+    cur += (size_t) idlen;
+    if (!get64(got_n) || !get64(got_keep) || !get64(mtp_done) || got_n != (uint64_t) n ||
+        got_keep != (uint64_t) keep) {
+        err = "kv store: slot_save header does not match the request";
+        return false;
+    }
+    cur += 4 * (size_t) n;
+    struct Slice {
+        const uint8_t* p = nullptr;
+        size_t bytes = 0;
+        bool swa = false;
+        const void* layer = nullptr;
+    };
+    std::vector<Slice> slices;
+    auto take_layer = [&](bool swa, const void* layer) -> bool {
+        uint64_t b = 0;
+        if (!get64(b) || b > session.size() - cur) return false;
+        slices.push_back({session.data() + cur, (size_t) b, swa, layer});
+        cur += (size_t) b;
+        return true;
+    };
+    for (int il = 0; il < I.g.n_layer; ++il) {
+        const Layer& l = I.tp > 1 ? I.TL[0][(size_t) il] : I.L[(size_t) il];
+        if (!take_layer(l.swa, &l)) {
+            err = "kv store: slot_save layer block out of bounds";
+            return false;
+        }
+    }
+    if (I.M.mtp && !take_layer(I.M.swa, &I.M)) {
+        err = "kv store: slot_save MTP block out of bounds";
+        return false;
+    }
+    const uint8_t* hsrc = nullptr;
+    size_t hbytes = 0;
+    if (I.hring) {
+        uint64_t b = 0;
+        if (!get64(b) || b > session.size() - cur) {
+            err = "kv store: slot_save hring block out of bounds";
+            return false;
+        }
+        hsrc = session.data() + cur;
+        hbytes = (size_t) b;
+        cur += (size_t) b;
+    }
+
+    // 3. Cut into one blob per (block, kind); ring tails live in the last block.
+    const size_t kvb = I.kv_rb(), pool_b = I.pool_b(), D = (size_t) I.g.ix_dim;
+    const size_t kp = (size_t) I.g.ix_kpool;
+    const size_t pool_rb = D * pool_b, ivg_rb = 2 * D * pool_b;
+    const size_t hrb = (size_t) I.g.n_embd * sizeof(float);
+    if (kp == 0 || seg_tok % kp != 0) {
+        err = "kv store: segment size is not a multiple of ix_kpool";
+        return false;
+    }
+    const size_t nblocks = (size_t) n / seg_tok;
+    const kv_codec::SegmentCodec codec;
+    kv_store::Blobs blobs;
+    blobs.reserve(nblocks * 3 + 2);
+    for (size_t bi = 0; bi < nblocks; ++bi) {
+        const int64_t b0 = (int64_t) (bi * seg_tok);
+        const bool last = bi + 1 == nblocks;
+        const size_t lat_run = (size_t) n * kvb;
+        const size_t pool_run = (size_t) (n / (int64_t) kp) * pool_rb;
+        const size_t ivg_run = (size_t) keep * ivg_rb;
+
+        kv_codec::LayerViews latv;
+        for (const Slice& s : slices) {
+            if (s.swa) continue;
+            if (s.bytes < lat_run + pool_run + ivg_run) {
+                err = "kv store: an indexed layer's slot block is too short";
+                return false;
+            }
+            latv.lat.push_back({const_cast<uint8_t*>(s.p + (size_t) b0 * kvb), seg_tok, kvb,
+                                s.layer, b0});
+        }
+        if (last && true)   // SWA tail persisted on disk
+            for (const Slice& s : slices) {
+                if (!s.swa) continue;
+                if (s.bytes < (size_t) keep * kvb) {
+                    err = "kv store: an SWA layer's slot block is too short";
+                    return false;
+                }
+                latv.swa.push_back({const_cast<uint8_t*>(s.p), (size_t) keep, kvb,
+                                    s.layer, n - keep});
+            }
+        kv_store::Blob lb;
+        lb.kind = kv_codec::Kind::Lat;
+        lb.block = (uint32_t) bi;
+        if (!codec.pack(ex, kv_codec::Kind::Lat, latv, lb.bytes, err)) return false;
+        blobs.push_back(std::move(lb));
+
+        kv_codec::LayerViews poolv;
+        for (const Slice& s : slices) {
+            if (s.swa) continue;
+            poolv.pool.push_back({const_cast<uint8_t*>(s.p + lat_run +
+                                  (size_t) (b0 / (int64_t) kp) * pool_rb),
+                                  seg_tok / kp, pool_rb, s.layer, b0 / (int64_t) kp});
+        }
+        kv_store::Blob pb;
+        pb.kind = kv_codec::Kind::Pool;
+        pb.block = (uint32_t) bi;
+        if (!codec.pack(ex, kv_codec::Kind::Pool, poolv, pb.bytes, err)) return false;
+        blobs.push_back(std::move(pb));
+
+        if (last) {
+            kv_codec::LayerViews ivg;
+            for (const Slice& s : slices) {
+                if (s.swa) continue;
+                ivg.ivg.push_back({const_cast<uint8_t*>(s.p + lat_run + pool_run),
+                                   (size_t) keep, ivg_rb, s.layer, n - keep});
+            }
+            kv_store::Blob vb;
+            vb.kind = kv_codec::Kind::Ivg;
+            vb.block = (uint32_t) bi;
+            if (!codec.pack(ex, kv_codec::Kind::Ivg, ivg, vb.bytes, err)) return false;
+            blobs.push_back(std::move(vb));
+            if (I.hring) {
+                if (hbytes < (size_t) keep * hrb) {
+                    err = "kv store: slot_save hring block is too short";
+                    return false;
+                }
+                kv_codec::LayerViews hv;
+                // hring TODO (B3b): only the LAST ring row is stored (the row at n-1,
+                // which is the MTP block's first input when a forward resumes at n).
+                // Rows at earlier positions are NOT in the blob.  kv_store_restore below
+                // therefore writes a single row and sets the slot's weak_safe_from_ floor
+                // to n: a rewind to an earlier point must go through snap_restore (which
+                // brings its own single row) or re-prefill from a safe point, never read
+                // those zeroed rows.  No silent fallthrough is allowed.
+                hv.hring = {const_cast<uint8_t*>(hsrc + (size_t) (keep - 1) * hrb),
+                            1, hrb, nullptr, n - 1};
+                kv_store::Blob hb;
+                hb.kind = kv_codec::Kind::Hring;
+                hb.block = (uint32_t) bi;
+                if (!codec.pack(ex, kv_codec::Kind::Hring, hv, hb.bytes, err)) return false;
+                blobs.push_back(std::move(hb));
+            }
+        }
+    }
+    session.clear();   // the blobs own their bytes now
+
+    // 4. Hand already-packed bytes to the store: it owns identity, integrity,
+    //    reserve/evict and upsert.  pics / tokens are checkpoint aux blobs.
+    kv_index::Db index;
+    std::string ierr;
+    if (!index.open(root, ierr)) {
+        err = "kv store index: " + ierr;
+        return false;
+    }
+    return kv_store::save(root, ex, tokens, pics, blobs, index, "segments", "aux",
+                          kv_store::write_threads_from_env(), err, rid_out, seg_tok,
+                          kv_store::cap_bytes_from_env(), nullptr);
+}
+
+bool Model::kv_store_restore(const std::string& root, const std::string& rid,
+                             const kv_codec::Hy4Expect& ex, std::string& err,
+                             const std::vector<kv_store::CatalogEntry>* catalog) {
+    err.clear();
+    if (!kv_store_enabled()) {
+        err = "hy4 kv store is off (set MAYA_HY4_KV_STORE=1)";
+        return false;
+    }
+    Impl& I = *m;
+    if (!kv_codec::identity_matches(ex.identity, slot_identity_for(false)) ||
+        !kv_codec::ctrl_tag_matches(ex.identity, slot_identity_for(false), kv_store_ctrl_tag(*this))) {
+        err = "kv store checkpoint is for another engine or model";
+        return false;
+    }
+    const size_t seg_tok = kv_store::segment_tokens_from_env();
+
+    // 1. Catalog + materialize: every shard is read and verified against its
+    //    content id; a bad one expires its checkpoint chain (ancestors survive).
+    std::vector<kv_store::CatalogEntry> owned_catalog;
+    const std::vector<kv_store::CatalogEntry>* cat = catalog;
+    if (!cat) {
+        std::vector<std::string> logs;
+        if (!kv_store::load_catalog(root, owned_catalog, &logs)) {
+            err = "kv store catalog is unavailable (no index.db or no checkpoints)";
+            return false;
+        }
+        cat = &owned_catalog;
+    }
+    bool found = false;
+    for (const auto& c : *cat)
+        if (c.rid == rid) found = true;
+    if (!found) {
+        err = "kv store checkpoint " + rid + " is not in the catalog";
+        return false;
+    }
+    kv_index::Db index;
+    std::string ierr;
+    if (!index.open(root, ierr)) {
+        err = "kv store index: " + ierr;
+        return false;
+    }
+    kv_store::Materialized mat;
+    if (!kv_store::materialize(root, ex, rid, index, mat, err)) return false;
+    if (const char* v = std::getenv("HY4_KV_RAM_DBG"); v && *v && *v != '0') {
+        auto& rc = kv_store::RamSegCache::instance();
+        uint64_t rh = 0, rm = 0; size_t rb = 0, re = 0;
+        rc.stats(rh, rm, rb, re);
+        std::fprintf(stderr, "hy4 kv ram-cache: hit=%llu miss=%llu bytes=%zu entries=%zu on=%d\n",
+                     (unsigned long long) rh, (unsigned long long) rm, rb, re, (int) rc.enabled());
+    }
+    const int64_t N = (int64_t) mat.tokens.size();
+    if (N <= 0 || N > I.o.max_ctx || (size_t) N % seg_tok != 0) {
+        err = "kv store checkpoint is not a 16K-aligned prefix of this context";
+        return false;
+    }
+
+    // 2. The live geometry decides how a blob splits into row runs.  Indexed
+    //    layers (trunk + MTP) come first, SWA layers last, both in layer order.
+    const size_t kvb = I.kv_rb(), pool_b = I.pool_b(), D = (size_t) I.g.ix_dim;
+    const size_t kp = (size_t) I.g.ix_kpool;
+    if (kp == 0 || seg_tok % kp != 0) {
+        err = "kv store: segment size is not a multiple of ix_kpool";
+        return false;
+    }
+    const size_t pool_rb = D * pool_b, ivg_rb = 2 * D * pool_b;
+    const size_t hrb = (size_t) I.g.n_embd * sizeof(float);
+    std::vector<const Layer*> ilay, slay;
+    for (int il = 0; il < I.g.n_layer; ++il) {
+        const Layer* l = I.tp > 1 ? &I.TL[0][(size_t) il] : &I.L[(size_t) il];
+        (l->swa ? slay : ilay).push_back(l);
+    }
+    if (I.M.mtp) ilay.push_back(&I.M);
+    if (ilay.empty()) {
+        err = "kv store: no indexed layers to restore";
+        return false;
+    }
+    const size_t nblocks = (size_t) N / seg_tok;
+
+    std::vector<std::vector<const kv_store::Blob*>> lat((size_t) nblocks), pool((size_t) nblocks);
+    const kv_store::Blob* ivg = nullptr;
+    const kv_store::Blob* hring = nullptr;
+    for (const auto& b : mat.blobs) {
+        if (b.block >= nblocks) {
+            err = "kv store: a blob's block is out of range";
+            return false;
+        }
+        switch (b.kind) {
+            case kv_codec::Kind::Lat:   lat[(size_t) b.block].push_back(&b); break;
+            case kv_codec::Kind::Pool:  pool[(size_t) b.block].push_back(&b); break;
+            case kv_codec::Kind::Ivg:   ivg = &b; break;
+            case kv_codec::Kind::Hring: hring = &b; break;
+            default: break;
+        }
+    }
+    if (!ivg || ivg->block != nblocks - 1 || ivg->bytes.empty() ||
+        ivg_rb == 0 || ivg->bytes.size() % (ilay.size() * ivg_rb) != 0) {
+        err = "kv store: missing or malformed ivg tail blob";
+        return false;
+    }
+    const size_t keep = ivg->bytes.size() / (ilay.size() * ivg_rb);
+    const int64_t back = std::max<int64_t>(I.g.n_swa, I.g.ix_kpool) - 1;
+    if (keep == 0 || keep > (size_t) I.ring || (int64_t) keep < std::min(N, back + 1)) {
+        err = "kv store: the checkpoint's ring window does not fit this start";
+        return false;
+    }
+    if (I.hring && (!hring || hring->block != nblocks - 1 || hring->bytes.size() != hrb)) {
+        err = "kv store: missing or malformed hring blob";
+        return false;
+    }
+    if (!I.hring && hring) {
+        err = "kv store: an hring blob for an engine without hring";
+        return false;
+    }
+
+    // 3. Rebuild a slot_save-format buffer, then let slot_load do EVERY write
+    //    into the live caches (stream_rows: tags / hi / spill file / VRAM ring).
+    //    This is deliberately not a bare VRAM write.
+    std::vector<uint8_t> session((size_t) slot_bytes(N, (int64_t) keep), 0);
+    size_t cur = 0;
+    auto put64 = [&](uint64_t v) {
+        std::memcpy(session.data() + cur, &v, 8);
+        cur += 8;
+    };
+    const std::string id = slot_identity();
+    put64(kHy4SlotMagic);
+    put64(id.size());
+    std::memcpy(session.data() + cur, id.data(), id.size());
+    cur += id.size();
+    put64((uint64_t) N);
+    put64((uint64_t) keep);
+    put64(0);   // mtp_done: the drafts regenerate from the restored row
+    std::memcpy(session.data() + cur, mat.tokens.data(), 4 * (size_t) N);
+    cur += 4 * (size_t) N;
+    std::unordered_map<const Layer*, size_t> off;
+    auto layer_hdr = [&](const Layer* l, bool swa) {
+        const uint64_t bytes = swa ? (uint64_t) keep * kvb
+                                   : (uint64_t) N * kvb +
+                                     (uint64_t) (N / (int64_t) kp) * pool_rb +
+                                     (uint64_t) keep * ivg_rb;
+        put64(bytes);
+        off[l] = cur;
+        cur += (size_t) bytes;
+    };
+    for (int il = 0; il < I.g.n_layer; ++il) {
+        const Layer* l = I.tp > 1 ? &I.TL[0][(size_t) il] : &I.L[(size_t) il];
+        layer_hdr(l, l->swa);
+    }
+    if (I.M.mtp) layer_hdr(&I.M, false);
+    size_t hoff = 0;
+    if (I.hring) {
+        put64((uint64_t) keep * hrb);
+        hoff = cur;
+        cur += (size_t) keep * hrb;
+    }
+    put64(kHy4SlotMagic);
+    if (cur != session.size()) {
+        err = "kv store: the rebuilt slot size is not its plan's (a bug)";
+        return false;
+    }
+
+    const kv_codec::SegmentCodec codec;
+    for (size_t bi = 0; bi < nblocks; ++bi) {
+        const bool last = bi + 1 == nblocks;
+        if (lat[(size_t) bi].size() != 1 || pool[(size_t) bi].size() != 1) {
+            err = "kv store: a block is missing its lat or pool blob";
+            return false;
+        }
+        kv_codec::LayerViews latv;
+        for (const Layer* l : ilay)
+            latv.lat.push_back({session.data() + off[l] + (size_t) (bi * seg_tok) * kvb,
+                                seg_tok, kvb, l, (int64_t) (bi * seg_tok)});
+        if (last && true)   // (B3b opt-in) symmetric with save: no SWA tail
+            for (const Layer* l : slay)
+                latv.swa.push_back({session.data() + off[l], (size_t) keep, kvb,
+                                    l, (int64_t) N - (int64_t) keep});
+        // An appended checkpoint reuses the parent's last Lat shard as a
+        // non-last block; that shard still carries the parent's SWA tail rows.
+        // They belong to the old last block, not this non-last one: unpack only
+        // the indexed prefix (no copy).
+        const std::vector<uint8_t>* lat_src = &lat[(size_t) bi][0]->bytes;
+        if (!last) {
+            size_t lat_total = 0;
+            if (!codec.row_layout(ex, kv_codec::Kind::Lat, latv, lat_total, err)) return false;
+            if (!codec.unpack_prefix(ex, kv_codec::Kind::Lat, lat_src->data(), lat_total, latv, err))
+                return false;
+        } else if (!codec.unpack(ex, kv_codec::Kind::Lat, *lat_src, latv, err)) {
+            return false;
+        }
+
+        kv_codec::LayerViews poolv;
+        for (const Layer* l : ilay)
+            poolv.pool.push_back({session.data() + off[l] + (size_t) N * kvb +
+                                  (size_t) (bi * seg_tok / (int64_t) kp) * pool_rb,
+                                  seg_tok / kp, pool_rb, l, (int64_t) (bi * seg_tok / (int64_t) kp)});
+        if (!codec.unpack(ex, kv_codec::Kind::Pool, pool[(size_t) bi][0]->bytes, poolv, err))
+            return false;
+
+        if (last) {
+            kv_codec::LayerViews ivgv;
+            for (const Layer* l : ilay)
+                ivgv.ivg.push_back({session.data() + off[l] + (size_t) N * kvb +
+                                    (size_t) (N / (int64_t) kp) * pool_rb,
+                                    (size_t) keep, ivg_rb, l, (int64_t) N - (int64_t) keep});
+            if (!codec.unpack(ex, kv_codec::Kind::Ivg, ivg->bytes, ivgv, err)) return false;
+            if (I.hring) {
+                kv_codec::LayerViews hv;
+                // hring TODO (B3b): the blob holds ONE row (the one before N), written
+                // into the last slot of the ring.  slot_load scatters it, and the weak
+                // resume floor set below refuses a rewind that would need an earlier
+                // (zero) row; snap_restore remains the only earlier-row provider.
+                hv.hring = {session.data() + hoff + (size_t) (keep - 1) * hrb,
+                            1, hrb, nullptr, N - 1};
+                if (!codec.unpack(ex, kv_codec::Kind::Hring, hring->bytes, hv, err)) return false;
+            }
+        }
+    }
+    mat.blobs.clear();
+    std::vector<int> toks((size_t) N);
+    for (size_t i = 0; i < (size_t) N; ++i) toks[i] = (int) mat.tokens[i];
+    int64_t got_keep = keep;
+    if (!slot_load(session.data(), session.size(), toks, got_keep, err)) return false;
+    // hring TODO (B3a): the store keeps only the row before N (see the pack block above),
+    // so a rewind to any earlier position would read zeroed hring rows.  Mark N as this
+    // slot's resume floor; weak_admit() refuses earlier points, and the snap path brings
+    // its own single row (snap_restore).  No effect when the store is off.
+    I.weak_after_restore(N);
+    return true;
+}
+
+void Model::weak_capture(const std::vector<int32_t>& tokens,
+                         const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish) {
+    if (!kv_store_enabled()) return;
+    Impl& I = *m;
+    I.weak_slots();
+    const int s = std::max(0, std::min(I.cur_, I.n_seq_ - 1));
+    const size_t n = std::min(tokens.size(), (size_t) std::max<int64_t>(0, I.end));
+    if (n == 0) return;
+    const uint64_t epoch = I.weak_epoch_[(size_t) s];
+    const uint64_t hash = snap_hash(tokens.data(), (int64_t) n);
+    const std::string ctag = kv_store_ctrl_tag(*this);
+    std::vector<Impl::WeakCkpt>& q = I.weak_by_slot_[(size_t) s];
+    for (const Impl::WeakCkpt& w : q)
+        if (w.at == (int64_t) n && w.hash == hash && w.epoch == epoch && w.ctrl_tag == ctag) return;   // dedupe
+    Impl::WeakCkpt w;
+    w.at = (int64_t) n;
+    w.hash = hash;
+    w.epoch = epoch;
+    w.ctrl_tag = ctag;
+    w.ring_lo = I.ring_lo;
+    const size_t back = (size_t) std::max<int64_t>(I.g.n_swa, I.g.ix_kpool);
+    w.keep = (int64_t) std::min({n, (size_t) I.ring, n - std::min(n, (size_t) std::max<int64_t>(0, I.ring_lo))});
+    if (w.keep < (int64_t) std::min(n, back)) return;   // no resumable window at this point
+    w.tokens.assign(tokens.begin(), tokens.begin() + (long) n);
+    for (const auto& p : pics)
+        if (p.first >= 0 && (size_t) p.first < n) w.pics.push_back(p);
+    (void) finish;   // kept in the API: a finish tail is the caller's boundary marker
+    q.push_back(std::move(w));
+    size_t cap = 16;
+    if (const char* v = std::getenv("MAYA_HY4_WEAK_KEEP"))
+        if (*v) {
+            char* end = nullptr;
+            const long x = std::strtol(v, &end, 10);
+            if (end != v && x > 0 && x < 1024) cap = (size_t) x;
+        }
+    if (q.size() > cap) q.erase(q.begin(), q.begin() + (long) (q.size() - cap));   // drop oldest first
+}
+
+size_t Model::weak_admit(const int32_t* ids, size_t n_ids,
+                         const std::vector<std::pair<int64_t, uint64_t>>& pics) {
+    if (!kv_store_enabled() || n_ids < 2) return 0;
+    Impl& I = *m;
+    if (I.weak_by_slot_.size() != (size_t) I.n_seq_ || I.weak_safe_from_.size() != (size_t) I.n_seq_) return 0;
+    const int s = std::max(0, std::min(I.cur_, I.n_seq_ - 1));
+    const uint64_t epoch = I.weak_epoch_[(size_t) s];
+    const std::string ctag = kv_store_ctrl_tag(*this);
+    std::vector<admit::PicRef> want, have;
+    for (const auto& p : pics) want.push_back({p.first, p.second});
+    size_t best = 0;
+    for (const Impl::WeakCkpt& w : I.weak_by_slot_[(size_t) s]) {
+        if (w.epoch != epoch || w.ctrl_tag != ctag || w.at <= 0 || (size_t) w.at >= n_ids || (size_t) w.at <= best) continue;
+        // No latent was copied: the live rings must still hold the window before this
+        // point, and the hring row before it must be one this session actually wrote.
+        if (!resumable(w.at) || w.at < I.weak_safe_from_[(size_t) s]) continue;
+        have.clear();
+        for (const auto& p : w.pics) have.push_back({p.first, p.second});
+        const size_t c = admit::prefix_with_pics(ids, n_ids, w.tokens.data(), w.tokens.size(), want, have);
+        if (c == w.tokens.size()) best = c;   // full, strict prefix only
+    }
+    if (best > 0) {
+        // Ling P0-3: a split at best overwrites every longer row of this lineage with
+        // the suffix's prefill, so those successors are no longer valid.
+        std::vector<Impl::WeakCkpt>& q = I.weak_by_slot_[(size_t) s];
+        q.erase(std::remove_if(q.begin(), q.end(), [&](const Impl::WeakCkpt& w) {
+                    return w.epoch == epoch && w.at > (int64_t) best;
+                }), q.end());
+    }
+    return best;
+}
+
 
 }  // namespace hy4
