@@ -958,6 +958,24 @@ static std::string kv_store_root(const std::string& pack) {
     return d && *d ? std::string(d) : (std::filesystem::path(pack) / "kv-store").string();
 }
 
+// (M8 opt-in) true when MAYA_HY4_KV_SWA_TAIL=2: disk checkpoints carry no SWA
+// tails, so a restore must re-prefill [N-REPLAY, N) with indexed layers keeping
+// their disk originals.  Mirrors Model::Impl::swa_tail_mode().
+static bool kv_swa_tail_none() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_HY4_KV_SWA_TAIL");
+        return v && *v == '2' && v[1] == '\0';
+    }();
+    return on;
+}
+// (M8) picture (start, hash) pairs for the SWA snapshot ring's vision guard.
+static std::vector<std::pair<int64_t, uint64_t>> pic_pairs(const std::vector<Pic>& pics) {
+    std::vector<std::pair<int64_t, uint64_t>> r;
+    r.reserve(pics.size());
+    for (const Pic& p : pics) r.push_back({p.start, p.hash});
+    return r;
+}
+
 static std::vector<hy4::admit::PicRef> held_refs(const std::vector<Held>& v) {
     std::vector<hy4::admit::PicRef> r;
     r.reserve(v.size());
@@ -1936,6 +1954,7 @@ struct ConvState {
     std::string        kv_rid;
     std::string        kv_pack;
     size_t             kv_saved = 0;
+    size_t             swa_hi = 0;              // (M8 mode B) replay window end N; chunks align to it
 
 };
 
@@ -2018,20 +2037,38 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
         const bool slot_switch = slots.on && (abl_changed || !(!state.empty() && from == state.size() && state.size() < r.ids.size()));
         if (slot_switch) slots.put(state, held, dirty);
         m.set_ablate(want_abl);
+        m.set_swa_replay(-1, -1);   // (M8) drop any previous request's replay window
+        cs.swa_hi = 0;
         // (M4) unified admit arbiter: live -> RAM weak -> disk catalog -> hy4_snap restore point.
         // With MAYA_HY4_KV_STORE off this is exactly the original live scan + restore point.
         if (cs.kv_writer) kv_store_writer_wait(cs.kv_writer, cs.kv_rid);
         cs.kv_rid.clear();
+        size_t restored_from = 0;
         try {
-            from = admit_prefix(m, r.ids, pics, state, held, pack, err, &cs.kv_rid);
+            from = admit_prefix(m, r.ids, pics, state, held, pack, err, &cs.kv_rid, &restored_from);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "hy4: admit_prefix: %s - read from 0\n", e.what());
-            cs.kv_rid.clear(); err.clear(); from = 0;
+            cs.kv_rid.clear(); err.clear(); from = 0; restored_from = 0;
         } catch (...) {
             std::fprintf(stderr, "hy4: admit_prefix: unknown failure - read from 0\n");
-            cs.kv_rid.clear(); err.clear(); from = 0;
+            cs.kv_rid.clear(); err.clear(); from = 0; restored_from = 0;
         }
-        cs.kv_saved = from;
+        // (M8 mode B) A tail-less disk restore leaves SWA rings empty.  Either hit the
+        // process-wide pinned SWA snapshot ring and skip replay, or re-prefill
+        // [N-REPLAY, N) with indexed layers keeping their disk originals.
+        if (kv_swa_tail_none() && restored_from > 0) {
+            cs.swa_hi = restored_from;   // save floor: never rewrite the restored last block
+            if (m.swa_snap_hit(r.ids.data(), r.ids.size(), (int64_t) restored_from, pic_pairs(pics))) {
+                from = restored_from;
+                std::fprintf(stderr, "hy4: swa snap hit at %zu (skip re-prefill)\n", restored_from);
+            } else {
+                const size_t replay = (size_t) std::min<int64_t>(hy4::Model::swa_replay_tokens(), (int64_t) restored_from);
+                from = restored_from - replay;
+                m.set_swa_replay((int64_t) from, (int64_t) cs.swa_hi);
+                std::fprintf(stderr, "hy4: swa re-prefill %zu..%zu (checkpoint %zu)\n", from, cs.swa_hi, restored_from);
+            }
+        }
+        cs.kv_saved = cs.swa_hi ? cs.swa_hi : from;
         if (slot_switch) {
             std::vector<Held> want;
             for (const Pic& x : pics) want.push_back({x.start, x.hash});
@@ -2041,7 +2078,8 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             else if (lost) from = 0;
         }
         cs.ablated = want_abl;
-        state.resize(from);
+        if (cs.swa_hi) state.assign(r.ids.begin(), r.ids.begin() + (long) from);
+        else state.resize(from);
         held.clear();
         {
             std::vector<hy4::Model::Image> rows;
@@ -2072,11 +2110,13 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
         // (HY4_PP: a body of more than a chunk that Model::forward would pipeline reads in one forward, its chunks
         //  overlapped over the two GPUs, then the last token alone as before; cancel looked at before and after it -
         //  a pipelined body is not stopped part way.  Unset, or not pipelined: a chunk a call as before)
-        const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
+        const bool pp_body = !cs.swa_hi && body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (pp_body && stopped(in)) cancel = true;
         for (size_t a = from; !cancel && a < r.ids.size();) {
+            size_t lim = (a < body ? body : r.ids.size()) - a;
+            if (cs.swa_hi && a < cs.swa_hi) lim = std::min(lim, cs.swa_hi - a);
             const int T = pp_body && a == from ? (int) (body - from)
-                                               : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
+                                               : (int) std::min<size_t>((size_t) C, lim);
             const bool last = a + (size_t) T == r.ids.size();
             if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
                 ok = false;
@@ -2733,7 +2773,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             s.cs.r = p.r; s.cs.pics = std::move(p.pics); s.cs.err.clear();
             s.cs.extra = Extra{}; s.cs.confs.clear();    // once per admitted request (same as N=1 serve)
             s.cs.kv_writer = kw[pick].get(); s.cs.kv_pack = pack;
-            s.cs.kv_rid.clear(); s.cs.kv_saved = 0;
+            s.cs.kv_rid.clear(); s.cs.kv_saved = 0; s.cs.swa_hi = 0;
             s.rid = p.r.rid; s.begun = false; s.busy = true;
             s.cs.state.clear(); s.cs.held.clear(); s.cs.dirty = false;
             waiting.pop_front();
@@ -2749,10 +2789,12 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             m.sync_all();
             m.seq_bind((int) i);
             t_rid = s.rid;
+            m.set_swa_replay(-1, -1);
             s.cs.err.clear();
             bool done = false;
             if (s.cs.kv_writer) kv_store_writer_wait(s.cs.kv_writer, s.cs.kv_rid);
             s.cs.kv_rid.clear();
+            s.cs.swa_hi = 0;
             if (in.asked_stop(s.rid)) {
                 s.cs.finish = "cancel";
                 s.cs.ended = true;

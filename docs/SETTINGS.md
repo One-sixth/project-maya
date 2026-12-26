@@ -3370,6 +3370,18 @@ The log says what happened (`hy4 slots: saved / took back / wrote ...`, the serv
 | `MAYA_HY4_WEAK_KEEP` | 16 | per-slot RAM weak points kept |
 | `HY4_KV_RAM_DBG` | off | nonzero: log the RAM segment cache's hit/miss stats on a restore |
 
+### SWA tail mode B, snapshot ring and async boundary D2H (opt-in, default off)
+
+When `MAYA_HY4_KV_STORE=1`, `MAYA_HY4_KV_SWA_TAIL=2` keeps SWA tails out of disk checkpoints (`swatail=none` appended to the cache identity, after the mainline `ablate` tag). A cold restore then re-prefills the last `MAYA_HY4_SWA_REPLAY` tokens with indexed layers keeping their disk originals and SWA layers truncating their visible keys at the replay floor; `MAYA_HY4_SWA_SNAP_N` enables a process-wide pinned SWA snapshot ring (keyed by token hash, picture `(start, hash)` and control tag) that skips the replay on a hit. `MAYA_HY4_KV_D2H_ASYNC=1` copies the boundary gather through a pinned arena on each layer's writing stream with per-GPU events instead of a global device sync + pageable copy; the resulting checkpoint bytes are identical to the sync path.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_HY4_KV_SWA_TAIL` | 0 (full) | `2`: no SWA tails on disk; cold restore re-prefills the tail window |
+| `MAYA_HY4_SWA_REPLAY` | 1024 | tokens re-prefilled after a tail-less restore (floored at the SWA window size) |
+| `MAYA_HY4_SWA_SNAP_N` | 0 | slots in the process-wide pinned SWA snapshot ring (`0`: off; tensor parallel >1 disables it) |
+| `MAYA_HY4_SWA_SNAP_TOK` | 2048 | SWA latent rows kept per ring slot |
+| `MAYA_HY4_KV_D2H_ASYNC` | off | `1`: pinned arena + same-stream async D2H for 16K boundary checkpoints |
+
 ## Inkling-2-Small
 
 thinkingmachines' [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) on

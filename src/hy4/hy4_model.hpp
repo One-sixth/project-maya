@@ -336,6 +336,17 @@ public:
                       const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish);
     size_t weak_admit(const int32_t* ids, size_t n_ids,
                       const std::vector<std::pair<int64_t, uint64_t>>& pics);
+    /// (M8 opt-in) SWA tail mode B + bounded replay + in-RAM SWA snapshot ring.
+    /// MAYA_HY4_KV_SWA_TAIL=2: disk checkpoints carry no SWA tails; a restore
+    /// re-prefills [N-REPLAY, N) with indexed layers keeping their disk originals,
+    /// or hits the process-wide pinned SWA snapshot ring and skips the replay.
+    /// MAYA_HY4_KV_D2H_ASYNC=1: pinned arena + same-stream async D2H at 16K boundaries.
+    void set_swa_replay(int64_t lo, int64_t hi);
+    static int64_t swa_replay_tokens();
+    void swa_snap_capture(const int32_t* toks, int64_t pos,
+                          const std::vector<std::pair<int64_t, uint64_t>>& pics);
+    bool swa_snap_hit(const int* ids, size_t n_ids, int64_t N,
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics);
     /// Refusal ablation per conversation (Options::ablate): ablate_loaded() whether a direction is loaded;
     /// set_ablate(on) switches the bound conversation's passes; ablating() returns the bound conversation's setting.
     bool ablate_loaded() const;

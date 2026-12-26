@@ -1630,6 +1630,205 @@ struct Model::Impl {
     }
     void weak_prune_at(int64_t pos0) { weak_prune_at_slot(cur_, pos0); }
 
+    // (B3b opt-in) SWA-tail-to-disk mode.  0 = full (default, byte-identical),
+    // 2 = none: don't persist SWA tails, and re-prefill [N-REPLAY, N) on restore
+    // with indexed layers skipping their KV/indexer writes (they keep the disk
+    // originals).  Read once; the env is fixed for the process lifetime.
+    static int swa_tail_mode() {
+        static const int mode = [] {
+            const char* v = std::getenv("MAYA_HY4_KV_SWA_TAIL");
+            return v && *v == '2' && v[1] == '\0' ? 2 : 0;
+        }();
+        return mode;
+    }
+
+    static int64_t swa_replay_tokens() {
+        static const int64_t n = [] {
+            const char* v = std::getenv("MAYA_HY4_SWA_REPLAY");
+            int64_t x = v && *v ? std::atoll(v) : 1024;
+            if (x <= 0) x = 1024;
+            // (B3b) hard floor = n_swa (512 for this pack): a re-prefill shorter
+            // than one SWA window would leave the decode's own window reading
+            // zeroed rows before replay_lo (DeepInfer valid_start constraint).
+            return std::max<int64_t>(x, 512);
+        }();
+        return n;
+    }
+    // Absolute position interval [lo,hi) in which indexed layers skip their
+    // KV/indexer writes.  [-1,-1] = off (default).  PER SLOT: the multi loop
+    // round-robins slots via seq_bind, so the window must follow cur_; a global
+    // would make slot B reuse slot A's window.  Set once per replay; async
+    // SplitPipe stage1 reads a snapshot in its own SpView.
+    std::vector<int64_t> swa_replay_lo_, swa_replay_hi_;
+    void swa_replay_slots() {
+        if (swa_replay_lo_.size() != (size_t) n_seq_) { swa_replay_lo_.assign((size_t) n_seq_, -1); swa_replay_hi_.assign((size_t) n_seq_, -1); }
+    }
+    void set_swa_replay(int64_t lo, int64_t hi) {
+        swa_replay_slots();
+        const int s = std::max(0, std::min(cur_, n_seq_ - 1));
+        swa_replay_lo_[(size_t) s] = lo; swa_replay_hi_[(size_t) s] = hi;
+    }
+    void clear_swa_replay() {
+        swa_replay_slots();
+        const int s = std::max(0, std::min(cur_, n_seq_ - 1));
+        swa_replay_lo_[(size_t) s] = swa_replay_hi_[(size_t) s] = -1;
+    }
+
+    // (B3b opt-in) in-RAM SWA snapshot ring: N slots, each holding the 30 SWA
+    // layers' most recent TOK latent rows, so a disk-checkpoint restore can skip
+    // the bounded re-prefill when a session churns back into a slot.  One pinned
+    // block, process-wide (shared across slots).  RAM only: cleared on restart.
+    // Default N=0 -> no allocation, no capture, no hit (byte-identical path).
+    static int swa_snap_n() {
+        static const int n = [] {
+            const char* v = std::getenv("MAYA_HY4_SWA_SNAP_N");
+            int x = v && *v ? std::atoi(v) : 0;
+            return x > 0 ? std::min(x, 256) : 0;
+        }();
+        return n;
+    }
+    static int swa_snap_tok() {
+        static const int t = [] {
+            const char* v = std::getenv("MAYA_HY4_SWA_SNAP_TOK");
+            int x = v && *v ? std::atoi(v) : 2048;
+            return x > 0 ? x : 2048;
+        }();
+        return t;
+    }
+    std::vector<hy4::SwaSnap> swa_snap_;      // size N; rows point into swa_snap_base_
+    uint8_t* swa_snap_base_ = nullptr;        // cudaMallocHost(N * stride)
+    size_t swa_snap_stride_ = 0;              // n_swa_layers * tok * kv_rb
+    std::mutex swa_snap_mu_;
+    uint64_t swa_snap_clock_ = 0;             // monotonic last-use clock
+    bool swa_snap_ready() const { return swa_snap_base_ != nullptr && !swa_snap_.empty(); }
+
+    // Lazy-allocate the pinned snapshot block on first use (only when N>0).
+    bool swa_snap_ensure() {
+        if (swa_snap_ready()) return true;
+        const int n = swa_snap_n();
+        if (n <= 0) return false;
+        if (tp > 1) {   // (P2) TP>1 has multiple member copies; snapshot ring handles TL[0] only
+            std::fprintf(stderr, "hy4 swa snap: disabled (tensor parallel > 1 not supported)\n");
+            return false;
+        }
+        const int tok = swa_snap_tok();
+        size_t nl = 0;
+        for (int il = 0; il < g.n_layer; ++il) {
+            const Layer& l = tp > 1 ? TL[0][(size_t) il] : L[(size_t) il];
+            if (l.swa) ++nl;
+        }
+        if (!nl) return false;
+        const size_t stride = nl * (size_t) tok * kv_rb();
+        void* base = nullptr;
+        if (cudaHostAlloc(&base, n * stride, cudaHostAllocPortable) != cudaSuccess) {
+            std::fprintf(stderr, "hy4 swa snap: pin of %d x %zu bytes failed - ring disabled\n", n, stride);
+            return false;   // stay off; default path untouched
+        }
+        swa_snap_base_ = (uint8_t*) base;
+        swa_snap_stride_ = stride;
+        swa_snap_.assign((size_t) n, hy4::SwaSnap{});
+        for (size_t i = 0; i < swa_snap_.size(); ++i) swa_snap_[(size_t) i].rows = swa_snap_base_ + i * stride;
+        std::fprintf(stderr, "hy4 swa snap: ring on - %d slots x %zu MiB (%zu layers, %d rows) pinned\n",
+                     n, stride / (1024 * 1024), nl, tok);
+        return true;
+    }
+    // Capture the current slot's SWA rows into the least-recently-used ring slot.
+    // Called at 16K/prompt/finish boundaries on the main thread, slot already bound.
+    void swa_snap_capture_impl(const int32_t* toks, int64_t pos,
+                               const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                               const std::string& ctrl_tag) {
+        if (!swa_snap_ensure()) return;
+        // `pos`/`toks` come from the拍点 (weak_capture's n/tokens), i.e. the 16K
+        // boundary or prompt boundary - the same (hash,N) a disk restore will
+        // query.  Using I.end/I.tokens here would key a different position.
+        if (!toks || pos <= 0 || pos > end) return;
+        const int64_t R = ring, lo = std::max<int64_t>(ring_lo, pos - R);
+        const int64_t back = std::max<int64_t>(g.n_swa, g.ix_kpool) - 1;
+        const int tok = swa_snap_tok();
+        const int64_t keep = std::min<int64_t>({tok, pos, R, pos - std::max<int64_t>(lo, 0)});
+        if (keep < std::min<int64_t>(pos, back + 1)) return;
+        const uint64_t h = hy4::snap_hash(toks, pos);
+        const std::string ctag = ctrl_tag;
+        // (vision guard) only pictures strictly before pos matter to this window
+        std::vector<std::pair<int64_t, uint64_t>> snap_pics;
+        for (const auto& p : pics) if (p.first >= 0 && p.first < pos) snap_pics.push_back(p);
+        const size_t kvb = kv_rb();
+        std::lock_guard<std::mutex> lk(swa_snap_mu_);
+        for (hy4::SwaSnap& s : swa_snap_)   // dedupe: same sequence+position+keep+pics+tag
+            if (s.at == pos && s.h == h && s.keep == keep && s.pics == snap_pics && s.ctrl_tag == ctag) {
+                s.used = ++swa_snap_clock_; return;
+            }
+        size_t v = 0;
+        for (size_t i = 1; i < swa_snap_.size(); ++i)
+            if (swa_snap_[i].used < swa_snap_[v].used) v = i;
+        hy4::SwaSnap& dst = swa_snap_[v];
+        std::string err;
+        bool ok = true;
+        size_t k = 0;
+        for (int il = 0; il < g.n_layer && (int) k < (int) (swa_snap_stride_ / (kvb * (size_t) tok)); ++il) {
+            Layer& l = tp > 1 ? TL[0][(size_t) il] : L[(size_t) il];
+            if (!l.swa) continue;
+            cudaSetDevice(G[(size_t) l.gpu].dev);
+            uint8_t* host = dst.rows + k * (size_t) tok * kvb;
+            if (!snap_copy((uint8_t*) l.kv, kvb, pos - keep, (int) keep, host, G[(size_t) l.gpu].s, true, err)) { ok = false; break; }
+            ++k;
+        }
+        if (!ok) { dst.at = -1; return; }   // (P2) invalidate victim on partial write
+        // (P2) wait each involved layer stream so the D2H really completed before
+        // this entry can be hit;拍点 is already serialized, so cost is contained.
+        for (int il = 0; il < g.n_layer; ++il) {
+            Layer& l = tp > 1 ? TL[0][(size_t) il] : L[(size_t) il];
+            if (!l.swa) continue;
+            cudaSetDevice(G[(size_t) l.gpu].dev);
+            cudaStreamSynchronize(G[(size_t) l.gpu].s);
+        }
+        dst.h = h; dst.at = pos; dst.keep = keep; dst.pics = std::move(snap_pics); dst.used = ++swa_snap_clock_;
+        dst.ctrl_tag = ctrl_tag;
+    }
+    // Try to satisfy a disk-restored checkpoint N from the ring.  Must be called
+    // after seq_bind / slots.take (put_rows writes the live slot's layers).  On a
+    // hit: scatter the SWA rows back, set cursors like slot_load, return true.
+    bool swa_snap_hit_impl(const int* ids, size_t n_ids, int64_t N,
+                           const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                           const std::string& ctrl_tag) {
+        if (!swa_snap_ready() || !ids || N <= 0 || n_ids < (size_t) N) return false;
+        const uint64_t h = hy4::snap_hash(ids, N);
+        const std::string ctag = ctrl_tag;
+        const int64_t back = std::max<int64_t>(g.n_swa, g.ix_kpool) - 1;
+        std::vector<std::pair<int64_t, uint64_t>> want;
+        for (const auto& p : pics) if (p.first >= 0 && p.first < N) want.push_back(p);
+        std::lock_guard<std::mutex> lk(swa_snap_mu_);
+        size_t best = swa_snap_.size();
+        for (size_t i = 0; i < swa_snap_.size(); ++i) {
+            const hy4::SwaSnap& s = swa_snap_[i];
+            // (vision/control-vector guard) same token hash is NOT enough
+            if (s.at == N && s.h == h && s.pics == want && s.ctrl_tag == ctag &&
+                s.keep >= std::min<int64_t>(N, back + 1)) { best = i; break; }
+        }
+        if (best == swa_snap_.size()) return false;
+        hy4::SwaSnap& src = swa_snap_[best];
+        const size_t kvb = kv_rb();
+        const int tok = swa_snap_tok();
+        std::string err;
+        bool ok = true;
+        size_t k = 0;
+        for (int il = 0; il < g.n_layer && (int) k < (int) (swa_snap_stride_ / (kvb * (size_t) tok)); ++il) {
+            Layer& l = tp > 1 ? TL[0][(size_t) il] : L[(size_t) il];
+            if (!l.swa) continue;
+            cudaSetDevice(G[(size_t) l.gpu].dev);
+            uint8_t* host = src.rows + k * (size_t) tok * kvb;
+            if (!snap_copy((uint8_t*) l.kv, kvb, N - src.keep, (int) src.keep, host, G[(size_t) l.gpu].s, false, err)) { ok = false; break; }
+            ++k;
+        }
+        if (!ok) return false;   // (P2) partial scatter never accepted -> caller replays
+        tokens.assign(ids, ids + (size_t) N);
+        end = N;
+        ring_lo = N - src.keep;
+        weak_after_restore(N);   // hring single-row resume floor (store on)
+        src.used = ++swa_snap_clock_;
+        return true;
+    }
+
     struct SessionState {
         std::vector<SessionCache> caches;   // parallel to cache_layers_
         float* hring = nullptr;             // the trunk's final-state ring (MTP/draft input)
@@ -8920,11 +9119,13 @@ struct Model::Impl {
         return on;
     }
     bool attn_prompt(Layer& l, Gpu& gp, int t0, int ts, int64_t p0, bool all, float scale, Deq& dq,
-                     bool qcat_f16 = false, bool o_f16 = false, bool attn_fp8 = false, uint8_t* q8_scratch = nullptr,
-                     int max_rows_hint = 0, int out_T_tot = 0, bool* out_packed = nullptr) {
+                     bool qcat_f16 = false, bool o_f16 = false, bool attn_fp8 = false, const uint8_t* q8_base = nullptr,
+                     int max_rows_hint = 0, int out_T_tot = 0, bool* out_packed = nullptr, int64_t vlo = -1) {
         const int H = l.H, KR = g.kv_row(), KL = g.kv_lora, maxk = g.ix_top_k + g.ix_kpool;
         const int64_t P0 = p0 + t0, k1 = P0 + ts;
-        const int64_t k0_raw = l.swa ? std::max<int64_t>(0, P0 - g.n_swa + 1) : 0;
+        int64_t k0_raw = l.swa ? std::max<int64_t>(0, P0 - g.n_swa + 1) : 0;
+        if (vlo >= 0 && k0_raw < vlo) k0_raw = vlo;   // (M8) DeepInfer max(pos-W+1, valid_start)
+        if (k0_raw >= k1) return false;
         const int64_t k0 = attn_fp8 ? (k0_raw & ~15LL) : k0_raw;
         const int nkr = (int) (k1 - k0);
         if (!l.swa && !all && nkr > dense_max) return false;
@@ -9311,23 +9512,36 @@ struct Model::Impl {
                    bool cache_only = false, bool xa_pre = false) {
         const int E = g.n_embd, H = l.H, KL = g.kv_lora, R = g.rope, KR = g.kv_row(), nope = g.nope();
         cudaStream_t s = gp.s;
+        // (M8 mode B) re-prefill after a tail-less disk restore: indexed layers keep
+        // their disk-original KV/indexer rows and skip writes; SWA layers write fresh
+        // windows and truncate their visible keys at replay_lo (DeepInfer valid_start).
+        // Absolute position interval per slot; [-1,-1] = off (default byte-identical).
+        const int slot = std::max(0, std::min(cur_, n_seq_ - 1));
+        const int64_t replay_lo = slot < (int) swa_replay_lo_.size() ? swa_replay_lo_[(size_t) slot] : -1;
+        const int64_t replay_hi = slot < (int) swa_replay_hi_.size() ? swa_replay_hi_[(size_t) slot] : -1;
+        const bool replay_in = replay_hi > replay_lo && p0 >= replay_lo && p0 + T <= replay_hi;
+        const bool replay_skip = replay_in && !l.swa;
+        const int64_t replay_vlo = (replay_in && l.swa) ? replay_lo : -1;
         part0(gp);
         if (cache_only) {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
-            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                        l.hs_store(cur_));
+            if (!replay_skip)
+                k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
+                            l.hs_store());
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
                 const int D = g.ix_dim, KP = g.ix_kpool;
                 k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, s);
                 ok2 = ok2 && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}},
                                       gp.ik, D, T);
-                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, s, ix_f16());
-                const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
-                if (g1 > g0)
-                    k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, s, ix_f16());
+                if (!replay_skip) {
+                    k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, s, ix_f16());
+                    const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
+                    if (g1 > g0)
+                        k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                                   l.pooled, s, ix_f16());
+                }
             }
             if (!ok2) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
             return ok2;
@@ -9373,7 +9587,7 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(gp.s4, gp.evf, 0));
             ok = mm_multi(gi, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T,
                           xa_pre);
-            if (batch_n > 0) {
+            if (!replay_skip) if (batch_n > 0) {
                 k::BatchPtrs bc;
                 for (int b = 0; b < T; ++b)
                     bc.p[b] = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx].kv;
@@ -9455,11 +9669,13 @@ struct Model::Impl {
             k::rmsnorm(gp.ik, ix_D, T, ix_D, l.ix_k_norm, g.eps, gp.ik, ix_D, s);
             ok = ok && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * ix_D}, {&l.ix_gate, gp.ivt + ix_D, (size_t) 2 * ix_D}},
                                 gp.ik, ix_D, T, false);
-            k::store_rows(gp.ivt, T, 2 * ix_D, l.ivg, ring, gp.pos, s, ix_f16());
-            const int64_t last = p0 + T - 1, g0 = p0 / ix_KP, g1 = (last + 1) / ix_KP;
-            if (g1 > g0)
-                k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), ix_KP, ix_D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                           l.pooled, s, ix_f16());
+            if (!replay_skip) {
+                k::store_rows(gp.ivt, T, 2 * ix_D, l.ivg, ring, gp.pos, s, ix_f16());
+                const int64_t last = p0 + T - 1, g0 = p0 / ix_KP, g1 = (last + 1) / ix_KP;
+                if (g1 > g0)
+                    k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), ix_KP, ix_D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                               l.pooled, s, ix_f16());
+            }
             if (!ix_proj_grouped)
                 ok = ok && mm(gp, l.ix_proj, gp.xa, E, T, gp.wt, ix_IH, 1.0f / std::sqrt((float) ix_D * ix_IH));
             const bool gemm_ix = ix_gemm != 0 && p0 + T > (int64_t) ix_gemm_from && (ix_gemm == 16 || !ix_f16()) &&
@@ -9535,7 +9751,7 @@ struct Model::Impl {
         }
         ok = ok && mm(gp, l.q_b, gp.qr, g.q_lora, T, gp.q, ldq_qb, 1.0f, qr_pre, false, hip_qb_f16);
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
-        if (batch_n > 0 && !afork) {
+        if (!replay_skip) if (batch_n > 0 && !afork) {
             if (l.res == 0) {
                 k::BatchPtrs bc;
                 for (int b = 0; b < T; ++b)
@@ -9775,15 +9991,17 @@ struct Model::Impl {
                                     gp.ik, D, T, ik_pre);
                 dbg("indexer_gate", l.il, gp, gp.ivt, T, 2 * D, D, D);
                 dbg("indexer_q", l.il, gp, gp.iq, T, (size_t) IH * D);
-                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, ix_f16());
-                // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
-                const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
-                if ((t_tp_cap || hs_capturing) && T <= W)
-                    k::ix_pool_dev(l.ivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, l.pooled, si,
-                                   ix_f16());
-                else if (g1 > g0)
-                    k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, si, ix_f16());
+                if (!replay_skip) {
+                    k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, ix_f16());
+                    // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
+                    const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
+                    if ((t_tp_cap || hs_capturing) && T <= W)
+                        k::ix_pool_dev(l.ivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, l.pooled, si,
+                                       ix_f16());
+                    else if (g1 > g0)
+                        k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                                   l.pooled, si, ix_f16());
+                }
                 if (!ix_all && !ix_proj_grouped) {
                     ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
                     dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
@@ -9918,7 +10136,8 @@ struct Model::Impl {
                     return;
                 bool opk = false;
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq, attn_f16_ok, attn_f16_ok, attn_fp8_ok,
-                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk : nullptr)) {
+                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk : nullptr,
+                                         replay_vlo)) {
                     ++o_total_cnt;
                     if (opk) ++o_packed_cnt;
                     return;
@@ -10135,12 +10354,13 @@ struct Model::Impl {
             //  H <= 8 (2.5x faster than 1-block/SM attn_flash_mt!), or attn_flash when H >= 16 / HY4_ATTN_FLASH=1)
             const bool fl_swa = attn_prompt_flash_flags(
                                     T > W, l.wrapped(), flash_on(gp), attn_fp8_ok, attn_f16_ok, H, (int) kv_fmt,
-                                    flash_4bit_on(), std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) > 0).fl_swa;
+                                    flash_4bit_on(), std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) > 0).fl_swa &&
+                                replay_vlo < 0;
             const bool fl = fl_swa && k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos,
                                                     g.n_swa, scale, l.sinks, gp.o, s, (int) kv_fmt);
             if (fl) part(gp, "attn: one pass (flash)", T);
             // (AMD RDNA, HY4_ATTN_WIN_WMMA=1: the same in one attn_wmma_kernel launch over each token's window)
-            const bool wf = !fl && T > W && !l.wrapped() && (int) kv_fmt < 2 &&
+            const bool wf = !fl && T > W && !l.wrapped() && replay_vlo < 0 && (int) kv_fmt < 2 &&
                             k::attention_wmma_window(gp.qcat, T, H, KL, R, l.kv, l.ring, gp.pos, g.n_swa, scale, l.sinks,
                                                      gp.o, s, (int) kv_fmt);
             if (wf) part(gp, "attn: one pass (window, matrix cores)", T);
@@ -10156,15 +10376,28 @@ struct Model::Impl {
                 const int ts = std::min(swa_step, T - t0);
                 bool opk_swa = false;
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq, attn_f16_ok, attn_f16_ok, attn_fp8_ok,
-                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk_swa : nullptr)) {
+                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk_swa : nullptr,
+                                         replay_vlo)) {
                     ++o_total_cnt;
                     if (opk_swa) ++o_packed_cnt;
                     continue;
                 }
                 const bool vo = vb8 && t0 == 0 && ts == T;
-                k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
-                             gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, (int) kv_fmt,
-                             q8o(vo, gp.xq, gp.xd));
+                if (replay_vlo >= 0) {
+                    std::vector<int> vlo_lo(ts), vlo_nk(ts);
+                    for (int i = 0; i < ts; ++i) {
+                        const int lo = std::max(gp.lo[t0 + i], (int) replay_vlo);
+                        const int hi = (int) std::min<int64_t>(gp.lo[t0 + i] + gp.nk[t0 + i], p0 + t0 + i + 1);
+                        vlo_lo[(size_t) i] = lo;
+                        vlo_nk[(size_t) i] = std::max(0, hi - lo);
+                    }
+                    k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0,
+                                 vlo_lo.data(), vlo_nk.data(), g.n_swa, scale, l.sinks, gp.ws,
+                                 gp.o + (size_t) t0 * H * KL, s, (int) kv_fmt, q8o(vo, gp.xq, gp.xd));
+                } else
+                    k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
+                                 gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, (int) kv_fmt,
+                                 q8o(vo, gp.xq, gp.xd));
                 vb_pre = vb_pre || vo;
                 part(gp, "attn: gathering kernel", T);
             }
@@ -20715,6 +20948,17 @@ static std::string kv_store_ctrl_tag(const Model& m) {
     return kv_codec::ablate_tag_of(base, m.slot_identity());
 }
 
+void Model::set_swa_replay(int64_t lo, int64_t hi) { m->set_swa_replay(lo, hi); }
+int64_t Model::swa_replay_tokens() { return Impl::swa_replay_tokens(); }
+void Model::swa_snap_capture(const int32_t* toks, int64_t pos,
+                             const std::vector<std::pair<int64_t, uint64_t>>& pics) {
+    m->swa_snap_capture_impl(toks, pos, pics, kv_store_ctrl_tag(*this));
+}
+bool Model::swa_snap_hit(const int* ids, size_t n_ids, int64_t N,
+                         const std::vector<std::pair<int64_t, uint64_t>>& pics) {
+    return m->swa_snap_hit_impl(ids, n_ids, N, pics, kv_store_ctrl_tag(*this));
+}
+
 std::string Model::slot_identity_for(bool ablated) const {
     const Impl& I = *m;
     std::string id = std::string("maya-hy4-session-1 engine=") + MAYA_VERSION + " layers=" + std::to_string(I.g.n_layer) +
@@ -21528,9 +21772,11 @@ kv_codec::Hy4Expect Model::kv_store_expect() const {
     const Impl& I = *m;
     kv_codec::Hy4Expect ex;
     ex.identity = slot_identity();
-    // ex.identity = base + combined control tag (base + ablate + cvec + lora + swatail).
-    // slot_identity() already carries the mainline ablate segment; the other segments
-    // are reserved and emit no bytes until their blocks are ported.
+    // (B3b opt-in) Mode B writes no SWA tails; tag the identity so full-mode
+    // checkpoints are never mistaken for tail-less ones (and back).  Appended
+    // only to ex.identity, never slot_identity() (which slot_save/load share).
+    // Control vector: on requests carry their tag; off/unloaded keeps "" (stock cache).
+    if (Impl::swa_tail_mode() == 2) ex.identity += " swatail=none";
     ex.n_layer = (uint32_t) I.g.n_layer;
     ex.kv_lora = (uint32_t) I.g.kv_lora;
     ex.rope = (uint32_t) I.g.rope;
@@ -21600,10 +21846,70 @@ bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
     const size_t pool_rb = D * pb, ivg_rb = 2 * D * pb;
     const size_t hrb = (size_t) I.g.n_embd * sizeof(float);
 
+    // (C2 opt-in) async D2H of the boundary gather into a pinned arena on each writing
+    // stream, instead of a global cudaDeviceSynchronize + synchronous pageable copies.
+    // Default off => the original path below runs byte-for-byte as before.
+    static const bool d2h_async = [] {
+        const char* e = std::getenv("MAYA_HY4_KV_D2H_ASYNC");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    struct D2HArena {
+        uint8_t* base = nullptr; size_t cap = 0;
+        cudaEvent_t ev[4] = {nullptr, nullptr, nullptr, nullptr};
+        ~D2HArena() {
+            for (auto& e : ev) if (e) cudaEventDestroy(e);
+            if (base) cudaFreeHost(base);
+        }
+    };
+    static D2HArena ar;   // main-thread-only (prepare_block is called from the serve loop);
+                          // a boundary fully packs into Blob::bytes before returning, so one
+                          // arena suffices for C2 (worker-side pack / double-buffer is C3).
+    if (d2h_async) {
+        // capacity: indexed lat (host_rows/copy) + pool + ivg (+ SWA when persisted) + hring.
+        // nidx/nswa counted below over the same layer order add_layer will use.
+        size_t nidx = 0, nswa = 0;
+        for (int il = 0; il < I.g.n_layer; ++il) {
+            const Layer& l = I.tp > 1 ? I.TL[0][(size_t) il] : I.L[(size_t) il];
+            if (l.swa) ++nswa; else ++nidx;
+        }
+        if (I.M.mtp) { if (I.M.swa) ++nswa; else ++nidx; }
+        const size_t swa_n = (Impl::swa_tail_mode() != 2) ? nswa : 0;
+        const size_t need = nidx * (size_t) seg_tok * kvb
+                          + nidx * (size_t) (seg_tok / kp) * pool_rb
+                          + nidx * (size_t) keep * ivg_rb
+                          + swa_n * (size_t) keep * kvb + hrb + 256;
+        if (!ar.base || ar.cap < need) {
+            if (ar.base) cudaFreeHost(ar.base);
+            uint8_t* p = nullptr;
+            if (cudaHostAlloc(&p, need, cudaHostAllocPortable) != cudaSuccess || !p) {
+                ar.base = nullptr; ar.cap = 0;
+                err = "kv store: pinned arena alloc failed"; return false;
+            }
+            ar.base = p; ar.cap = need;
+        }
+        for (size_t g = 0; g < I.G.size() && g < 4; ++g) {
+            if (!ar.ev[g]) {
+                cudaSetDevice(I.G[g].dev);   // event must be created in the device that records it
+                if (cudaEventCreate(&ar.ev[g]) != cudaSuccess) {
+                    err = "kv store: cudaEventCreate failed"; return false;
+                }
+            }
+        }
+    } else {
+        for (Gpu& gp : I.G) {
+            cudaSetDevice(gp.dev);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = std::string("a GPU: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+    }
+
     struct LBuf {
         const Layer* l = nullptr;
         bool swa = false;
         std::vector<uint8_t> lat, pool, ivg, swa_buf;   // sync path storage
+        uint8_t *lat_p = nullptr, *pool_p = nullptr, *ivg_p = nullptr, *swa_p = nullptr; // active dst
     };
     std::vector<LBuf> lb;
     lb.reserve((size_t) I.g.n_layer + (I.M.mtp ? 1 : 0));
@@ -21617,16 +21923,27 @@ bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
         if (!dst && dst_vec) dst = dst_vec->data();
         if (!ok || cnt <= 0) return;
         const uint8_t* d = static_cast<const uint8_t*>(dev);
+        auto cp = [](void* dstp, const void* srcp, size_t nb, cudaStream_t st) {
+            return cudaMemcpyAsync(dstp, srcp, nb, cudaMemcpyDeviceToHost, st);
+        };
         if (!ring) {
-            if (cudaMemcpy(dst, d + (size_t) p0 * rb, (size_t) cnt * rb,
-                           cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+            if (d2h_async) {
+                if (cp(dst, d + (size_t) p0 * rb, (size_t) cnt * rb, s) != cudaSuccess) ok = false;
+            } else if (cudaMemcpy(dst, d + (size_t) p0 * rb, (size_t) cnt * rb,
+                                  cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
         } else {
             const int64_t ss = p0 % ring, a = std::min(cnt, ring - ss);
-            if (cudaMemcpy(dst, d + (size_t) ss * rb, (size_t) a * rb,
-                           cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
-            if (cnt > a && ok &&
-                cudaMemcpy(dst + (size_t) a * rb, d, (size_t) (cnt - a) * rb,
-                           cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+            if (d2h_async) {
+                if (cp(dst, d + (size_t) ss * rb, (size_t) a * rb, s) != cudaSuccess) ok = false;
+                if (cnt > a && ok &&
+                    cp(dst + (size_t) a * rb, d, (size_t) (cnt - a) * rb, s) != cudaSuccess) ok = false;
+            } else {
+                if (cudaMemcpy(dst, d + (size_t) ss * rb, (size_t) a * rb,
+                               cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+                if (cnt > a && ok &&
+                    cudaMemcpy(dst + (size_t) a * rb, d, (size_t) (cnt - a) * rb,
+                               cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+            }
         }
     };
 
@@ -21638,6 +21955,10 @@ bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
         // global barrier used to drain it before this host-side memcpy.  drain just
         // this layer's write stream so a tiered SplitPipe prefill cannot read stale
         // host rows.  No-op when sync path already drained everything.
+        if (d2h_async && l.res > 0) {
+            cudaSetDevice(I.G[(size_t) l.gpu].dev);
+            if (cudaStreamSynchronize(I.G[(size_t) l.gpu].s) != cudaSuccess) { ok = false; return; }
+        }
         const uint8_t* base = (const uint8_t*) l.hrows;
         if (!l.hidx) {
             std::memcpy(dst, base + (size_t) b0 * kvb, (size_t) (n - b0) * kvb);
@@ -21677,6 +21998,11 @@ bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
         }
     };
 
+    // arena cursor (async path): regions in the same order as the capacity calc above.
+    size_t cur = 0;
+    auto arena_take = [&](size_t bytes) -> uint8_t* {
+        uint8_t* p = ar.base + cur; cur += bytes; return p;
+    };
     auto add_layer = [&](const Layer& l) {
         cudaSetDevice(I.G[(size_t) l.gpu].dev);
         cudaStream_t s = I.G[(size_t) l.gpu].s;   // KV write stream for this layer's GPU
@@ -21687,18 +22013,36 @@ bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
             const size_t lat_bytes = (size_t) seg_tok * kvb;
             const size_t pool_bytes = (size_t) (seg_tok / kp) * pool_rb;
             const size_t ivg_bytes = (size_t) keep * ivg_rb;
+            if (d2h_async) {
+                b.lat_p = arena_take(lat_bytes);
+                b.pool_p = arena_take(pool_bytes);
+                b.ivg_p = arena_take(ivg_bytes);
+                if (l.res > 0) host_rows(l, b.lat_p);
+                else copy_rows(l.kv, kvb, b0, (int64_t) seg_tok, 0, b.lat_p, nullptr, s);
+                copy_rows(l.pooled, pool_rb, b0 / (int64_t) kp,
+                          (int64_t) (seg_tok / kp), 0, b.pool_p, nullptr, s);
+                copy_rows(l.ivg, ivg_rb, n - keep, keep, R, b.ivg_p, nullptr, s);
+            } else {
                 if (l.res > 0) { b.lat.resize(lat_bytes); host_rows(l, b.lat.data()); }
                 else copy_rows(l.kv, kvb, b0, (int64_t) seg_tok, 0, nullptr, &b.lat, s);
                 copy_rows(l.pooled, pool_rb, b0 / (int64_t) kp,
                           (int64_t) (seg_tok / kp), 0, nullptr, &b.pool, s);
                 copy_rows(l.ivg, ivg_rb, n - keep, keep, R, nullptr, &b.ivg, s);
-        } else if (true) {
+                b.lat_p = b.lat.data(); b.pool_p = b.pool.data(); b.ivg_p = b.ivg.data();
+            }
+        } else if (Impl::swa_tail_mode() != 2) {
             // (perf) mode B writes no SWA tail to disk (see :13150), so gathering the
             // SWA window here is pure waste: ~203MB of synchronous D2H per 16K boundary
             // that is discarded at pack time.  Skip the copy entirely when the tail is
             // not persisted; keep/R checks above still apply to the indexed layers.
             const size_t swa_bytes = (size_t) keep * kvb;
+            if (d2h_async) {
+                b.swa_p = arena_take(swa_bytes);
+                copy_rows(l.kv, kvb, n - keep, keep, l.ring, b.swa_p, nullptr, s);
+            } else {
                 copy_rows(l.kv, kvb, n - keep, keep, l.ring, nullptr, &b.swa_buf, s);
+                b.swa_p = b.swa_buf.data();
+            }
         }
         lb.push_back(std::move(b));
     };
@@ -21707,6 +22051,49 @@ bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
         add_layer(I.tp > 1 ? I.TL[0][(size_t) il] : I.L[(size_t) il]);
     if (I.M.mtp && ok) add_layer(I.M);
     if (!ok) { err = "kv store: gathering the new block failed"; return false; }
+
+    if (d2h_async) {
+        // hring is copied below into the arena; enqueue it too, then record one event
+        // per involved GPU stream AFTER all copies on that stream are enqueued.
+        uint8_t* hr_p = I.hring ? arena_take(hrb) : nullptr;
+        if (I.hring) {
+            cudaSetDevice(I.G[(size_t) I.head_gpu].dev);
+            copy_rows(I.hring, hrb, n - 1, 1, R, hr_p, nullptr, I.G[(size_t) I.head_gpu].s);
+        }
+        if (!ok) { err = "kv store: gathering hring failed"; return false; }
+        // record events on every GPU that had a copy (all G in the split / head case)
+        for (size_t g = 0; g < I.G.size() && g < 4; ++g) {
+            cudaSetDevice(I.G[g].dev);
+            if (cudaEventRecord(ar.ev[g], I.G[g].s) != cudaSuccess) {
+                err = "kv store: cudaEventRecord failed"; return false;
+            }
+            if (cudaEventSynchronize(ar.ev[g]) != cudaSuccess) {
+                err = "kv store: cudaEventSynchronize failed"; return false;
+            }
+        }
+        // build views from arena pointers (hring handled below with hr_p)
+        const kv_codec::SegmentCodec codec2;
+        auto add_blob2 = [&](kv_codec::Kind kind, const kv_codec::LayerViews& v) -> bool {
+            kv_store::Blob b; b.kind = kind; b.block = (uint32_t) block;
+            if (!codec2.pack(ex, kind, v, b.bytes, err)) return false;
+            blobs.push_back(std::move(b)); return true;
+        };
+        kv_codec::LayerViews latv, poolv, ivg;
+        for (const LBuf& b : lb) {
+            if (!b.swa) latv.lat.push_back({b.lat_p, (size_t) seg_tok, kvb, b.l, b0});
+            else if (Impl::swa_tail_mode() != 2) latv.swa.push_back({b.swa_p, (size_t) keep, kvb, b.l, n - keep});
+            if (!b.swa) poolv.pool.push_back({b.pool_p, (size_t) (seg_tok / kp), pool_rb, b.l, b0 / (int64_t) kp});
+            if (!b.swa) ivg.ivg.push_back({b.ivg_p, (size_t) keep, ivg_rb, b.l, n - keep});
+        }
+        if (!add_blob2(kv_codec::Kind::Lat, latv)) return false;
+        if (!add_blob2(kv_codec::Kind::Pool, poolv)) return false;
+        if (!add_blob2(kv_codec::Kind::Ivg, ivg)) return false;
+        if (I.hring) {
+            kv_codec::LayerViews hv; hv.hring = {hr_p, 1, hrb, nullptr, n - 1};
+            if (!add_blob2(kv_codec::Kind::Hring, hv)) return false;
+        }
+        return true;
+    }
 
     const kv_codec::SegmentCodec codec;
     auto add_blob = [&](kv_codec::Kind kind, const kv_codec::LayerViews& v) -> bool {
@@ -21723,7 +22110,7 @@ bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
         if (!b.swa)
             latv.lat.push_back({const_cast<uint8_t*>(b.lat.data()), (size_t) seg_tok, kvb,
                                 b.l, b0});
-        else if (true)   // SWA tail persisted on disk
+        else if (Impl::swa_tail_mode() != 2)   // (B3b opt-in) mode B: no SWA tail on disk
             latv.swa.push_back({const_cast<uint8_t*>(b.swa_buf.data()), (size_t) keep, kvb,
                                 b.l, n - keep});
     }
@@ -21918,7 +22305,7 @@ bool Model::kv_store_save(const std::string& root, const std::vector<int32_t>& t
             latv.lat.push_back({const_cast<uint8_t*>(s.p + (size_t) b0 * kvb), seg_tok, kvb,
                                 s.layer, b0});
         }
-        if (last && true)   // SWA tail persisted on disk
+        if (last && Impl::swa_tail_mode() != 2)   // (B3b opt-in) mode B: no SWA tail on disk
             for (const Slice& s : slices) {
                 if (!s.swa) continue;
                 if (s.bytes < (size_t) keep * kvb) {
@@ -22168,7 +22555,7 @@ bool Model::kv_store_restore(const std::string& root, const std::string& rid,
         for (const Layer* l : ilay)
             latv.lat.push_back({session.data() + off[l] + (size_t) (bi * seg_tok) * kvb,
                                 seg_tok, kvb, l, (int64_t) (bi * seg_tok)});
-        if (last && true)   // (B3b opt-in) symmetric with save: no SWA tail
+        if (last && Impl::swa_tail_mode() != 2)   // (B3b opt-in) symmetric with save: no SWA tail
             for (const Layer* l : slay)
                 latv.swa.push_back({session.data() + off[l], (size_t) keep, kvb,
                                     l, (int64_t) N - (int64_t) keep});
@@ -22262,6 +22649,10 @@ void Model::weak_capture(const std::vector<int32_t>& tokens,
             if (end != v && x > 0 && x < 1024) cap = (size_t) x;
         }
     if (q.size() > cap) q.erase(q.begin(), q.begin() + (long) (q.size() - cap));   // drop oldest first
+    // (B3b opt-in) every weak拍点 (16K/prompt/finish) also captures an SWA snapshot
+    // keyed by the SAME (hash, n) the weak point uses, so a disk restore of that n can
+    // look it up.  The ring is gated by MAYA_HY4_SWA_SNAP_N>0 (no-op otherwise).
+    m->swa_snap_capture_impl(tokens.data(), (int64_t) n, pics, kv_store_ctrl_tag(*this));
 }
 
 size_t Model::weak_admit(const int32_t* ids, size_t n_ids,
