@@ -5094,7 +5094,17 @@ class Service:
                  "slot_ram_bytes": "Parked DeepSeek conversation payload bytes in RAM",
                  "slot_ram_cap": "Parked DeepSeek conversation RAM budget, bytes; 0 means count-limited only",
                  "vram_used": "Expert slots in use in VRAM", "vram_slots": "Expert slots in VRAM",
-                 "ram_used": "Expert slots in use in RAM", "ram_slots": "Expert slots in RAM"}
+                 "ram_used": "Expert slots in use in RAM", "ram_slots": "Expert slots in RAM",
+                 "hit_real": "VRAM hits already resident at route time, / routed picks (HY4_HIT_BREAKDOWN)",
+                 "hit_swap": "Misses fetched into a VRAM slot and computed there, / routed picks (HY4_HIT_BREAKDOWN)",
+                 "hit_mem": "GPU read-in-place from pinned RAM, / routed picks (HY4_HIT_BREAKDOWN)",
+                 "mem_cpu": "Picks computed on the CPU lane, / routed picks (HY4_HIT_BREAKDOWN)",
+                 "sp_pro": "SplitPipe prologue mean wall time per round, ms (HY4_SPLITPIPE_PROF)",
+                 "sp_s0": "SplitPipe stage0 mean wall time per round, ms (HY4_SPLITPIPE_PROF)",
+                 "sp_s1": "SplitPipe stage1 (worker) mean wall time per round, ms (HY4_SPLITPIPE_PROF)",
+                 "sp_wait": "SplitPipe wait+sample mean wall time per round, ms (HY4_SPLITPIPE_PROF)",
+                 "sp_round": "SplitPipe full round mean wall time, ms (HY4_SPLITPIPE_PROF)",
+                 "sp_rounds": "SplitPipe rounds since start (HY4_SPLITPIPE_PROF)"}
     PROM_STAT_COUNTERS = {"eg_lookup_rows", "eg_lookup_hits", "eg_lookup_reads"}
     # the DeepSeek engine's turns by how many answers shared them (--parallel's STAT, #1352): a round's tokens and time
     # by the answers in it, a prompt piece's by the answers beside it (0: read alone) - totals since the engine started

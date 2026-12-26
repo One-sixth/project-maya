@@ -403,10 +403,45 @@ public:
     /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
     /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
     bool pipelines(int n) const;
+    /// (HY4_SPLITPIPE) whether this load could host a two-stage decode (step-0 probe; no execution change yet).
+    /// False when HY4_SPLITPIPE is unset or the layer split / drafter shape cannot support it.
+    bool splitpipe_ok() const;
+    /// (HY4_SPLITPIPE S4c) two-stage decode pipeline API.  All are inert / no-op when SplitPipe is not active.
+    /// sp_active() is true only when the probe passed and buffers/worker are ready.  sp_start() launches the
+    /// worker once; sp_submit_stage0() queues a window's stage0 and returns a job id; sp_wait_job() waits for
+    /// its stage1 (logits D2H visible); sp_post_draft() produces the next round's drafts from the settled snap;
+    /// sp_round_fence() is the single CUDA-error consumption point.  Non-SplitPipe loads never call these.
+    bool sp_active() const;
+    bool sp_prefill_ok() const;
+    bool sp_dead() const;
+    bool sp_start(std::string& err);
+    void sp_stop();
+    long sp_submit_stage0(const int* ids, int T, int64_t pos0, int want, float* logits_out, int slot, std::string& err);
+    /// (HY4_SP_PREFILL=1) prefill chunk: run stage0 alone (overlaps the previous chunk's stage1), then
+    /// sp_prefill_submit() binds the post-stage0 view and queues the job.  The caller waits the previous job
+    /// before submitting, so view[slot] is free.
+    bool sp_prefill_stage0(const int* ids, int T, int64_t pos0, int want, std::string& err);
+    long sp_prefill_submit(const int* ids, int T, int64_t pos0, int want, float* logits_out, int slot, std::string& err);
+    bool sp_wait_job(long job, int slot, std::string& err);
+    bool sp_post_draft(int slot, int tok, int64_t pos, int n, float floor,
+                       std::vector<int>& drafts, std::vector<float>& confs, std::string& err,
+                       int base = -1, float sure = 0.0f);
+    bool sp_round_fence(std::string& err);
+
     /// the GPUs a layer is split over (tensor parallel: 2 or more; 1: the layer split or one GPU)
     int tensor_parallel() const;
     int eos() const;
     const Stats& stats() const;
+    /// (HY4_HIT_BREAKDOWN, opt-in) the fetch hit classes since load, as [total, real, swapped, mem_gpu, mem_cpu]
+    /// read back from the GPU counters; empty when the switch is off or no fetch is running.
+    std::vector<unsigned long long> fetch_hits() const;
+    /// (HY4_SPLITPIPE_PROF, opt-in) cumulative SplitPipe stage wall time in microseconds, as
+    /// [prologue, stage0, stage1, wait, worker_idle, round, rounds]; empty when off or SplitPipe inactive.
+    std::vector<unsigned long long> splitpipe_prof() const;
+    /// (HY4_SPLITPIPE_PROF) whether stage timing is on, so the caller can skip clock reads entirely when off.
+    bool sp_prof_enabled() const;
+    /// (HY4_SPLITPIPE_PROF) main-thread stage timing: add `us` microseconds to stage 0..5, bump rounds if stage==5.
+    void sp_prof_add(int stage, unsigned long long us) const;
     std::vector<std::string> info_lines() const;
     /// The web app's map of the GPUs: a "VRAM dev=.. total=.. free=.. weights=.. kv=.. pool=.. slots=.. layers=a-b"
     /// line a GPU (serve/gpu_map.py), measured now

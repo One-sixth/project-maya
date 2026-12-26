@@ -1908,6 +1908,24 @@ static void emit_T(int t) {
     if (t_rid < 0) std::printf("T %d\n", t);
     else std::printf("T %d %d\n", t_rid, t);
 }
+// (HY4_HIT_BREAKDOWN / HY4_SPLITPIPE_PROF, opt-in) append the four fetch hit classes as shares of all
+// routed picks and the SplitPipe stage wall times in ms to STAT.  Both are empty when off, so the STAT
+// line stays byte-identical on the default path.
+static void emit_stat_breakdown(const hy4::Model& m) {
+    const std::vector<unsigned long long> hb = m.fetch_hits();
+    if (!hb.empty() && hb[0] > 0) {
+        const double hn = (double) hb[0];
+        std::printf(" hit_real=%.4f hit_swap=%.4f hit_mem=%.4f mem_cpu=%.4f",
+                    (double) hb[1] / hn, (double) hb[2] / hn, (double) hb[3] / hn, (double) hb[4] / hn);
+    }
+    const std::vector<unsigned long long> sp = m.splitpipe_prof();
+    if (sp.size() == 7 && sp[6] > 0) {
+        const double nr = (double) sp[6];
+        std::printf(" sp_pro=%.3f sp_s0=%.3f sp_s1=%.3f sp_wait=%.3f sp_round=%.3f sp_rounds=%llu",
+                    sp[0] / nr / 1000, sp[1] / nr / 1000, sp[2] / nr / 1000, sp[3] / nr / 1000,
+                    sp[5] / nr / 1000, (unsigned long long) sp[6]);
+    }
+}
 static void emit_ERR(const char* msg) {
     if (t_rid < 0) std::printf("ERR %s\n", msg);
     else std::printf("ERR %d %s\n", t_rid, msg);
@@ -2015,7 +2033,7 @@ static void begin_decode(ConvState& cs, hy4::Model& m, std::vector<float>& lg,
 enum PrefillStep { PF_OK = 1, PF_EARLY = 0 };
 static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
                          std::vector<float>& lg, std::string& err, bool abl_default,
-                         const std::string& pack, bool lora_default = false) {
+                         const std::string& pack, bool lora_default = false, int slot = -1) {
     // aliases: bind every ConvState field to its original local name (body stays verbatim)
     std::vector<int>&  state  = cs.state;
     std::vector<Held>& held   = cs.held;
@@ -2129,13 +2147,32 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
         //  a pipelined body is not stopped part way.  Unset, or not pipelined: a chunk a call as before)
         const bool pp_body = !cs.swa_hi && body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (pp_body && stopped(in)) cancel = true;
+        // (HY4_SP_PREFILL, opt-in) pipeline prompt chunks: stage0 of chunk k on the main thread overlaps
+        // stage1 of chunk k-1 on the worker.  Wait the pending job before overwriting its view[slot].
+        bool sp_pf = slot >= 0 && !pp_body && !alone && m.sp_prefill_ok();
+        if (sp_pf) {
+            std::string se;
+            if (!m.sp_start(se)) { err = se; ok = false; cancel = true; sp_pf = false; }
+        }
+        long sp_pf_job = -1;
         for (size_t a = from; !cancel && a < r.ids.size();) {
             size_t lim = (a < body ? body : r.ids.size()) - a;
             if (cs.swa_hi && a < cs.swa_hi) lim = std::min(lim, cs.swa_hi - a);
             const int T = pp_body && a == from ? (int) (body - from)
                                                : (int) std::min<size_t>((size_t) C, lim);
             const bool last = a + (size_t) T == r.ids.size();
-            if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
+            if (sp_pf) {
+                if (sp_pf_job >= 0) {
+                    if (!m.sp_wait_job(sp_pf_job, slot, err)) { sp_pf_job = -1; ok = false; break; }
+                    sp_pf_job = -1;
+                }
+                m.sync_all();
+                m.seq_bind(slot);
+                if (!m.sp_prefill_stage0(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, err)) { ok = false; break; }
+                sp_pf_job = m.sp_prefill_submit(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0,
+                                                last ? lg.data() : nullptr, slot, err);
+                if (sp_pf_job < 0) { ok = false; break; }
+            } else if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
                 ok = false;
                 break;
             }
@@ -2161,6 +2198,10 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
                 cancel = true;
                 break;
             }
+        }
+        if (sp_pf_job >= 0) {
+            std::string e;
+            if (!m.sp_wait_job(sp_pf_job, slot, e)) { ok = false; err = e; }
         }
         dirty = true;   // (the caches' conversation is a new one now)
         t1 = now() * 1e3;
@@ -2223,14 +2264,15 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
         auto stat_line = [&]() {
             const double ms = now() * 1e3 - t1;
             const long long d_ex = (long long) m.stats().experts - ex0;
-            const long long d_cpu = (long long) m.stats().cpu_experts - cpu0;
-            const double d_eg = m.stats().engram_ms - eg0;
+            const long long d_cpu = std::max<long long>(0, (long long) m.stats().cpu_experts - cpu0);
+            const double d_eg = std::max<double>(0.0, m.stats().engram_ms - eg0);
             std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f", ms > 0 ? 1000.0 * (double) produced / ms : 0.0,
                         produced > 0 ? ms / (double) produced : 0.0,
                         d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
                         produced > 0 ? (double) d_cpu / (double) produced : 0.0);
             if (d_off > 0) std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld", (double) d_acc / (double) d_off, d_acc,
                                        d_off);
+            emit_stat_breakdown(m);
             std::printf(" engram_ms=%.3f\n", produced > 0 ? d_eg / (double) produced : 0.0);
         };
         static const bool lk_log = std::getenv("HY4_LOOKUP_LOG") != nullptr;   // (debugging: a line a step)
@@ -2666,6 +2708,23 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         std::vector<float> lg;
         bool lg_pin = false;
         void init_lg(hy4::Model& m) { lg.assign((size_t) m.vocab(), 0.0f); lg_pin = hy4::Model::pin(lg.data(), lg.size() * sizeof(float)); }
+        // (HY4_SPLITPIPE) per-slot multi-row pinned logits + this step's window/job state.
+        std::vector<float> lgw;
+        bool lgw_pin = false;
+        std::vector<int> sp_win;
+        long spjob = -1;
+        int spk = 0, spwant = 1;
+        int64_t sppos = 0;
+        bool sp_spec = false;
+        float sp_floor = 0;
+        void ensure_lgw(hy4::Model& m, int rows) {
+            const size_t need = (size_t) rows * (size_t) m.vocab();
+            if (lgw.size() < need) {
+                if (lgw_pin) { hy4::Model::unpin(lgw.data()); lgw_pin = false; }
+                lgw.assign(need, 0.0f);
+                lgw_pin = hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float));
+            }
+        }
     };
     std::vector<RunSlot> S((size_t) N);
     for (auto& s : S) s.init_lg(m);
@@ -2696,8 +2755,8 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         }
         const double ms = now() * 1e3 - cs.t1;
         const long long d_ex = (long long) m.stats().experts - cs.ex0;
-        const long long d_cpu = (long long) m.stats().cpu_experts - cs.cpu0;
-        const double d_eg = m.stats().engram_ms - cs.eg0;
+        const long long d_cpu = std::max<long long>(0, (long long) m.stats().cpu_experts - cs.cpu0);
+        const double d_eg = std::max<double>(0.0, m.stats().engram_ms - cs.eg0);
         std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f",
                     ms > 0 ? 1000.0 * (double) cs.produced / ms : 0.0,
                     cs.produced > 0 ? ms / (double) cs.produced : 0.0,
@@ -2705,6 +2764,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                     cs.produced > 0 ? (double) d_cpu / (double) cs.produced : 0.0);
         if (cs.d_off > 0) std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld",
                                       (double) cs.d_acc / (double) cs.d_off, cs.d_acc, cs.d_off);
+        emit_stat_breakdown(m);
         std::printf(" engram_ms=%.3f\n", cs.produced > 0 ? d_eg / (double) cs.produced : 0.0);
         const double t2 = now() * 1e3;
         emit_DONE(cs.produced, cs.r.ids.size(), cs.t1 - cs.t0, t2 - cs.t1, cs.finish, cs.d_acc, cs.d_off, cs.from,
@@ -2800,8 +2860,199 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             waiting.pop_front();
             (void) m.late_check(false);   // (#1026) what this request's start allocates, against the reserve (as serve())
         }
+        // ---- HY4_SPLITPIPE: three-phase two-stage decode round (opt-in, default off) -------------------
+        // All busy begun slots in this group submit stage0 on the main thread while sp_worker runs stage1 on
+        // the other GPU; then every job is waited, sampled and drafted AFTER all stage1 work has settled.
+        auto sp_emit = [&](RunSlot& S_, int t) -> bool {
+            ConvState& cs = S_.cs;
+            t_rid = S_.rid;
+            emit_T(t);
+            ++cs.produced;
+            cs.lk.add(t);
+            if (cs.in_think && t == cs.r.think_end) cs.in_think = false;
+            if (cs.produced % 8 == 0) {
+                const double ms = now() * 1e3 - cs.t1;
+                const long long d_ex = (long long) m.stats().experts - cs.ex0;
+                const long long d_cpu = std::max<long long>(0, (long long) m.stats().cpu_experts - cs.cpu0);
+                const double d_eg = std::max<double>(0.0, m.stats().engram_ms - cs.eg0);
+                std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f",
+                            ms > 0 ? 1000.0 * (double) cs.produced / ms : 0.0,
+                            cs.produced > 0 ? ms / (double) cs.produced : 0.0,
+                            d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
+                            cs.produced > 0 ? (double) d_cpu / (double) cs.produced : 0.0);
+                emit_stat_breakdown(m);
+                std::printf(" engram_ms=%.3f\n", cs.produced > 0 ? d_eg / (double) cs.produced : 0.0);
+            }
+            std::fflush(stdout);
+            if (std::find(eos.begin(), eos.end(), t) != eos.end()) { cs.finish = "stop"; return false; }
+            return cs.produced < cs.r.max_new && (int64_t) cs.state.size() + 2 < m.max_ctx();
+        };
+        // Phase A: emit this step's token, build the window from last round's accepted drafts, compute pos/room.
+        auto sp_prologue = [&](RunSlot& S_) {
+            ConvState& cs = S_.cs;
+            const int rid = S_.rid;
+            t_rid = rid;
+            if (in.asked_stop(rid)) { cs.finish = "cancel"; cs.ended = true; return; }
+            if (cs.in_think && (cs.produced >= cs.r.think_budget || in.wrap.load()) && cs.tok != cs.r.think_end)
+                cs.tok = cs.r.think_end;
+            if (!sp_emit(S_, cs.tok)) { cs.ended = true; return; }
+            const int64_t pos = (int64_t) cs.state.size();
+            long long room = std::min<long long>(cs.r.max_new - cs.produced, m.max_ctx() - pos - 2);
+            if (cs.in_think) room = std::min<long long>(room, cs.r.think_budget - cs.produced);
+            if (cs.in_think && in.wrap.load()) room = 0;
+            const bool spec = cs.spec;
+            const float floor = cs.floor;
+            int k = 0;
+            if (spec && room > 0)
+                while (k < (int) cs.drafts.size() && k < (int) cs.confs.size() && cs.confs[(size_t) k] >= floor) ++k;
+            S_.sp_win.assign(1, cs.tok);
+            S_.sp_win.insert(S_.sp_win.end(), cs.drafts.begin(), cs.drafts.begin() + k);
+            S_.spk = k; S_.spwant = k + 1; S_.sppos = pos;
+            S_.sp_spec = spec; S_.sp_floor = floor;
+        };
+        // Phase B: bind + submit stage0 (ids are deep-copied into the job).
+        auto sp_submit = [&](RunSlot& S_, int slot) {
+            t_rid = S_.rid;
+            S_.ensure_lgw(m, S_.spwant);
+            std::string e;
+            const long j = m.sp_submit_stage0(S_.sp_win.data(), (int) S_.sp_win.size(), S_.sppos, S_.spwant,
+                                              S_.lgw.data(), slot, e);
+            if (j < 0) { S_.cs.err = e; S_.cs.ended = true; S_.spjob = -1; }
+            else S_.spjob = j;
+        };
+        // Phase C: wait for stage1, sample from the ready lgw, then post this round's drafts for next round.
+        auto sp_sample = [&](RunSlot& S_, int slot) {
+            ConvState& cs = S_.cs;
+            t_rid = S_.rid;
+            if (S_.spjob < 0) return;
+            std::string e;
+            if (!m.sp_wait_job(S_.spjob, slot, e)) {
+                cs.err = e; cs.ended = true; cs.drafts.clear(); cs.confs.clear();
+                S_.spjob = -1; return;
+            }
+            S_.spjob = -1;
+            const int k = S_.spk;
+            if (k == 0) cs.extra.seen(0, 0, n_draft);
+            cs.state.push_back(cs.tok);
+            if (k > 0) cs.d_off += k;
+            const long long acc0 = cs.d_acc;
+            bool more = true;
+            int next = -1;
+            const Req& r = cs.r;
+            const bool skip_lg = greedy_top(r) && m.has_row_top();
+            const bool gpu_samp_on = !(std::getenv("HY4_GPU_SAMPLE") && std::atoi(std::getenv("HY4_GPU_SAMPLE")) == 0);
+            const bool gpu_samp = !skip_lg && gpu_samp_on && plain_sampling(r) && m.has_row_sample();
+            const bool gpu_topk = !skip_lg && !gpu_samp && gpu_samp_on && r.temperature > 0.0f &&
+                                  !mm3::sample::penalised(r) && r.top_k > 0 && r.top_k <= 64 && m.has_row_sample();
+            const bool no_lg = skip_lg || gpu_samp || gpu_topk;
+            const bool plain = plain_sampling(r);
+            const int V = m.vocab();
+            std::vector<std::pair<int, float>> gpu_cands;
+            const float* lgw = S_.lgw.data();
+            for (int i = 0; i <= k && more && skip_lg; ++i) {
+                const int best = m.row_top(i);
+                if (i == k) { next = best >= 0 ? best : 0; break; }
+                const int x = cs.drafts[(size_t) i];
+                if (best != x) { next = best >= 0 ? best : 0; break; }
+                ++cs.d_acc;
+                if (in.stop.load()) { cs.finish = "cancel"; more = false; break; }
+                if (cs.in_think && x == r.think_end) cs.in_think = false;
+                more = sp_emit(S_, x);
+                cs.state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && gpu_samp; ++i) {
+                const auto sr = m.row_sample(i);
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                if (i == k) { next = sr.ok && sr.draw_all >= 0 ? sr.draw_all : 0; break; }
+                const int x = cs.drafts[(size_t) i];
+                if (!(sr.ok && u01(cs.rng) < sr.p_draft)) { next = sr.ok && sr.draw_skip >= 0 ? sr.draw_skip : 0; break; }
+                ++cs.d_acc;
+                if (in.stop.load()) { cs.finish = "cancel"; more = false; break; }
+                if (cs.in_think && x == r.think_end) cs.in_think = false;
+                more = sp_emit(S_, x);
+                cs.state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && gpu_topk; ++i) {
+                std::vector<std::pair<int, double>> d;
+                if (m.row_topk(i, gpu_cands)) d = mm3::sample::dist_c(std::move(gpu_cands), {}, {}, r, cs.state);
+                else d = {{0, 1.0}};
+                if (i == k) { next = mm3::sample::draw(d, cs.rng); break; }
+                const int x = cs.drafts[(size_t) i];
+                double px = 0;
+                for (const auto& [t, q] : d) if (t == x) px = q;
+                if (!(std::uniform_real_distribution<double>(0.0, 1.0)(cs.rng) < px)) {
+                    next = mm3::sample::draw(d, cs.rng, x); break;
+                }
+                ++cs.d_acc;
+                if (in.stop.load()) { cs.finish = "cancel"; more = false; break; }
+                if (cs.in_think && x == r.think_end) cs.in_think = false;
+                more = sp_emit(S_, x);
+                cs.state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && !no_lg && plain; ++i) {
+                cs.wts.of(lgw + (size_t) i * (size_t) V, V, r.temperature, m.row_top(i));
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                if (i == k) { next = cs.wts.draw(u01(cs.rng)); break; }
+                const int x = cs.drafts[(size_t) i];
+                if (!(u01(cs.rng) < cs.wts.p(x))) { next = cs.wts.draw(u01(cs.rng), x); break; }
+                ++cs.d_acc;
+                if (stopped(in)) { cs.finish = "cancel"; more = false; break; }
+                if (cs.in_think && x == r.think_end) cs.in_think = false;
+                more = sp_emit(S_, x);
+                cs.state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && !no_lg && !plain; ++i) {
+                const auto d = row_dist(lgw + (size_t) i * (size_t) V, V, r, cs.state, m.row_top(i));
+                if (i == k) { next = mm3::sample::draw(d, cs.rng); break; }
+                const int x = cs.drafts[(size_t) i];
+                double px = 0;
+                for (const auto& [t, q] : d) if (t == x) px = q;
+                const bool keep = r.temperature > 0.0f ? std::uniform_real_distribution<double>(0.0, 1.0)(cs.rng) < px
+                                                       : d[0].first == x;
+                if (!keep) {
+                    next = r.temperature > 0.0f ? mm3::sample::draw(d, cs.rng, x) : d[0].first;
+                    break;
+                }
+                ++cs.d_acc;
+                if (stopped(in)) { cs.finish = "cancel"; more = false; break; }
+                if (cs.in_think && x == r.think_end) cs.in_think = false;
+                more = sp_emit(S_, x);
+                cs.state.push_back(x);
+            }
+            cs.extra.seen(k, (int) (cs.d_acc - acc0), n_draft);
+            if (!more) { cs.ended = true; cs.drafts.clear(); cs.confs.clear(); return; }
+            cs.tok = next;
+        };
+        // Phase D: post next round's drafts.  MUST run only after every stage1 job in the round has been waited,
+        // otherwise the worker may still be using the global df/hg scratch on the head GPU.
+        auto sp_next_draft = [&](RunSlot& S_, int slot) {
+            ConvState& cs = S_.cs;
+            t_rid = S_.rid;
+            if (cs.ended || !S_.sp_spec) { cs.drafts.clear(); cs.confs.clear(); return; }
+            long long room2 = std::min<long long>(cs.r.max_new - cs.produced, m.max_ctx() - (int64_t) cs.state.size() - 2);
+            if (cs.in_think) room2 = std::min<long long>(room2, cs.r.think_budget - cs.produced);
+            if (room2 > 0) {
+                const int n = (int) std::min<long long>(room2, n_draft + cs.extra.now());
+                std::string e;
+                if (!m.sp_post_draft(slot, cs.tok, (int64_t) cs.state.size(), n, S_.sp_floor,
+                                    cs.drafts, cs.confs, e, n_draft, sure)) {
+                    cs.err = e; cs.ended = true; cs.drafts.clear(); cs.confs.clear(); return;
+                }
+            } else { cs.drafts.clear(); cs.confs.clear(); }
+        };
         // round over busy slots
         bool any = false;
+        // (HY4_SPLITPIPE P2) a stalled/failed stage1 job still owns g1's scratch: never run the serial path.
+        if (m.sp_dead()) {
+            for (size_t i = 0; i < S.size(); ++i) {
+                RunSlot& s = S[i];
+                if (!s.busy) continue;
+                t_rid = s.rid;
+                finish_slot_tail(s, "SplitPipe: worker failed or stalled (restart the engine)");
+                s.busy = false;
+                in.forget(s.rid);
+            }
+        }
         // Pass 1: prefill any admitted slots that have not begun decoding yet (and honor early STOP).
         for (size_t i = 0; i < S.size(); ++i) {
             RunSlot& s = S[i];
@@ -2824,7 +3075,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 done = true;
             }
             if (!done) {
-                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default, pack, lora_default)) done = true;
+                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default, pack, lora_default, (int) i)) done = true;
                 else {
                     begin_decode(s.cs, m, s.lg, counter, n_draft, floor0, n_more, sure, need, la);
                     s.begun = true;
@@ -2851,7 +3102,86 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         for (size_t i = 0; i < S.size(); ++i)
             if (S[i].busy && S[i].begun) ++n_busy_begun;
         if (n_busy_begun > 0) any = true;
-        if (batch_on && n_busy_begun >= 2) {
+        // (HY4_SPLITPIPE, opt-in) when >=2 decode slots are in flight and every busy slot in this round is
+        // decode, submit all their stage0s on the main thread while the worker runs stage1 (g1).
+        // Gated on !la.on: copy-draft lookups need decode_round's lk.propose/judge protocol.
+        std::vector<int> sp_slots;
+        if (m.sp_active() && !la.on) {
+            for (size_t i = 0; i < S.size(); ++i) {
+                const RunSlot& s = S[i];
+                if (s.busy && s.begun && !s.cs.ended && !s.cs.lk.on) sp_slots.push_back((int) i);
+            }
+        }
+        const bool spRound = m.sp_active() && !la.on && sp_slots.size() >= 2 &&
+                             sp_slots.size() == (size_t) n_busy_begun;
+        if (spRound) {
+            std::string se;
+            if (!m.sp_start(se)) {   // launch the worker once
+                for (int s : sp_slots) {
+                    t_rid = S[(size_t) s].rid;
+                    finish_slot_tail(S[(size_t) s], se);
+                    S[(size_t) s].busy = false;
+                    in.forget(S[(size_t) s].rid);
+                }
+            } else {
+                const bool sp_on = m.sp_prof_enabled();
+                auto now_us = [sp_on] {
+                    return sp_on ? (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count() / 1000 : 0ULL;
+                };
+                const unsigned long long rnd0 = now_us();
+                // phase A: prologues (emit tokens, build windows) on the main thread
+                const unsigned long long pro0 = now_us();
+                for (int s : sp_slots) {
+                    try { sp_prologue(S[(size_t) s]); }
+                    catch (const std::exception& e) { S[(size_t) s].cs.err = e.what(); S[(size_t) s].cs.ended = true; }
+                    catch (...) { S[(size_t) s].cs.err = "SP: prologue"; S[(size_t) s].cs.ended = true; }
+                }
+                m.sp_prof_add(0, now_us() - pro0);
+                // phase B: bind + submit stage0 for every slot; worker starts as soon as the first is posted
+                const unsigned long long s00 = now_us();
+                for (int s : sp_slots) {
+                    RunSlot& R = S[(size_t) s];
+                    if (R.cs.ended) continue;
+                    m.sync_all();
+                    m.seq_bind(s);
+                    try { sp_submit(R, s); }
+                    catch (const std::exception& e) { R.cs.err = e.what(); R.cs.ended = true; R.spjob = -1; }
+                    catch (...) { R.cs.err = "SP: submit"; R.cs.ended = true; R.spjob = -1; }
+                }
+                m.sp_prof_add(1, now_us() - s00);
+                // phase C: wait for stage1, sample, then post next round's drafts after all jobs have settled
+                const unsigned long long wt0 = now_us();
+                for (int s : sp_slots) {
+                    try { sp_sample(S[(size_t) s], s); }
+                    catch (const std::exception& e) { S[(size_t) s].cs.err = e.what(); S[(size_t) s].cs.ended = true; }
+                    catch (...) { S[(size_t) s].cs.err = "SP: sample"; S[(size_t) s].cs.ended = true; }
+                }
+                m.sp_prof_add(3, now_us() - wt0);
+                for (int s : sp_slots) {
+                    RunSlot& R = S[(size_t) s];
+                    if (R.spjob >= 0 && R.cs.ended) { std::string ignored; m.sp_wait_job(R.spjob, s, ignored); R.spjob = -1; }
+                    if (R.spjob >= 0) { std::string ignored; m.sp_wait_job(R.spjob, s, ignored); R.spjob = -1; }
+                }
+                for (int s : sp_slots) {
+                    try { sp_next_draft(S[(size_t) s], s); }
+                    catch (const std::exception& e) { S[(size_t) s].cs.err = e.what(); S[(size_t) s].cs.ended = true; }
+                    catch (...) { S[(size_t) s].cs.err = "SP: draft"; S[(size_t) s].cs.ended = true; }
+                }
+                std::string fe;
+                if (!m.sp_round_fence(fe))
+                    for (int s : sp_slots) { S[(size_t) s].cs.err = fe; S[(size_t) s].cs.ended = true; }
+                m.sp_prof_add(5, now_us() - rnd0);
+                for (int s : sp_slots) {
+                    RunSlot& R = S[(size_t) s];
+                    if (!R.cs.ended) continue;
+                    m.sync_all();
+                    t_rid = R.rid;
+                    finish_slot_tail(R, R.cs.err);
+                    R.busy = false;
+                    in.forget(R.rid);
+                }
+            }
+        } else if (batch_on && n_busy_begun >= 2) {
             for (size_t i = 0; i < S.size(); ++i) {
                 RunSlot& s = S[i];
                 if (!s.busy || !s.begun) continue;
@@ -2888,14 +3218,15 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 if (cs.produced % 8 == 0) {
                     const double ms = now() * 1e3 - cs.t1;
                     const long long d_ex = (long long) m.stats().experts - cs.ex0;
-                    const long long d_cpu = (long long) m.stats().cpu_experts - cs.cpu0;
-                    const double d_eg = m.stats().engram_ms - cs.eg0;
-                    std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f engram_ms=%.3f\n",
+                    const long long d_cpu = std::max<long long>(0, (long long) m.stats().cpu_experts - cs.cpu0);
+                    const double d_eg = std::max<double>(0.0, m.stats().engram_ms - cs.eg0);
+                    std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f",
                                 ms > 0 ? 1000.0 * (double) cs.produced / ms : 0.0,
                                 cs.produced > 0 ? ms / (double) cs.produced : 0.0,
                                 d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
-                                cs.produced > 0 ? (double) d_cpu / (double) cs.produced : 0.0,
-                                cs.produced > 0 ? d_eg / (double) cs.produced : 0.0);
+                                cs.produced > 0 ? (double) d_cpu / (double) cs.produced : 0.0);
+                    emit_stat_breakdown(m);
+                    std::printf(" engram_ms=%.3f\n", cs.produced > 0 ? d_eg / (double) cs.produced : 0.0);
                 }
                 std::fflush(stdout);
                 const bool is_eos = std::find(eos.begin(), eos.end(), cs.tok) != eos.end();
@@ -3011,8 +3342,12 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         }
     }
     t_rid = -1;
+    m.sp_stop();
     if (lg_batch_pin) hy4::Model::unpin(lg_batch.data());
-    for (auto& s : S) if (s.lg_pin) hy4::Model::unpin(s.lg.data());
+    for (auto& s : S) {
+        if (s.lg_pin) hy4::Model::unpin(s.lg.data());
+        if (s.lgw_pin) hy4::Model::unpin(s.lgw.data());
+    }
     return 0;
 }
 

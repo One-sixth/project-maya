@@ -293,6 +293,25 @@ const TIER_SETS = {
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
   ],
 };
+// (HY4_HIT_BREAKDOWN opt-in) the four fetch hit classes as shares of all routed picks; appended to the hy4 tiles only
+// when the engine reports hit_real.  scale turns the 0..1 share into a percentage; sub notes the cost of each path.
+// (HY4_SPLITPIPE_PROF opt-in) mean stage wall time per SplitPipe round, ms.  Appended to the hy4 tiles only when
+// the engine reports sp_round.  stage1 + a small worker-idle with a round near the max of the stages = good overlap.
+const HY4_SP_TILES = [
+  {key: "sp_s0", label: "SP stage0", unit: " ms", digits: 2, sub: "main thread, GPU 0's layers"},
+  {key: "sp_s1", label: "SP stage1", unit: " ms", digits: 2, sub: "worker, GPU 1's layers + head (decode only)"},
+  {key: "sp_round", label: "SP round", unit: " ms", digits: 2, sub: "full round wall · near max(s0,s1) = overlapped"},
+];
+const HY4_HIT_TILES = [
+  {key: "hit_real", label: "True hit", unit: "%", digits: 1, tone: "good", scale: 100,
+   sub: "already in a VRAM slot when routed · fastest"},
+  {key: "hit_swap", label: "Swapped in", unit: "%", digits: 1, tone: "info", scale: 100,
+   sub: "miss fetched into a VRAM slot, then computed there · +bus copy"},
+  {key: "hit_mem", label: "Memory hit", unit: "%", digits: 1, tone: "info", scale: 100,
+   sub: "GPU read in place from pinned RAM, not swapped in · slowest GPU path"},
+  {key: "mem_cpu", label: "Memory compute", unit: "%", digits: 1, tone: "warn", scale: 100,
+   sub: "computed on the CPU lane · host time"},
+];
 export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? "ds4" : eng && eng.engine_kind === "mm3" ? "mm3"
                                            : eng && eng.engine_kind === "qwen" ? "qwen"
                                            : eng && eng.engine_kind === "ik2" ? "ik2"
@@ -386,8 +405,12 @@ function Tiers({t, eng, hw, gpuMap}) {
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
   if (!hy4 && !q4Gpu && !ncGpu && t.now.vram_used == null && t.now.ram_used == null) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
-  const set = tierSet(eng);
+  let set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
+  // (HY4_HIT_BREAKDOWN / HY4_SPLITPIPE_PROF opt-in) append only when the engine reports them, so tierSet's default
+  // keys stay unchanged (the dashboard tests and the probe-off panel are byte-identical).
+  if (hy4 && n.hit_real != null) set = set.concat(HY4_HIT_TILES);
+  if (hy4 && n.sp_round != null) set = set.concat(HY4_SP_TILES);
   const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0);
   const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || 0;
   const age = n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
@@ -433,8 +456,8 @@ function Tiers({t, eng, hw, gpuMap}) {
       <span><i class="sw sw--ram"></i>${ramLabel} <b class="num">${fmt(ru)}${ramGb == null ? "" : ` · ${fmt(ramGb, 1)} GB`}</b></span>
       <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
     <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
-      ${set.map((x) => {
-        const v = n[x.key];
+      ${set.filter((x) => !x.when || n[x.when] != null).map((x) => {
+        const v = n[x.key] == null ? null : (x.scale ? n[x.key] * x.scale : n[x.key]);
         let sub = x.sub, tip = null;
         if (x.key === "engram_ms" && eng && eng.engram_lookups) sub = `${fmt(+eng.engram_lookups)} n-gram lookups a token`;
         if (x.key === "engram_ms" && n.eg_lookup_rows > 0) {   // (its host cache, #522: the share found in RAM)

@@ -3321,6 +3321,23 @@ the plan; the plan's refund and load's allocation come from the same `carve()` b
 default off) lets the half-chunk ping-pong prompt path run when a half exceeds `HY4_ATTN_SUB`/`ta()`: attention and dense
 FFN then run in `ta()` sub-chunks so the existing scratch stays bounded (active when `ta() > 2 * W` and `T > ta()`).
 Both default off paths are unchanged byte for byte.
+### Hy4-Flash: SplitPipe two-stage pipeline and hit breakdown (private opt-in)
+
+`HY4_SPLITPIPE=1` (opt-in, default off) overlaps two conversations' token windows on a layer-split two-GPU load
+with `--parallel N>=2`: the main thread runs stage 0 (GPU 0's layers) for every busy slot while a worker thread
+runs stage 1 (GPU 1's layers + head + DFly2 draft) for the previous slots. It requires two contiguous layer GPUs,
+DFly2 active with the head on stage 1's GPU (`--main-gpu 1`), no tensor parallel, no helper split, no `HY4_PP`,
+no KV spill, and `--lookup off` (copy-draft lookups stay on the standard decode path). The engine prints
+`INFO HY4_SPLITPIPE: capable ...`, `... N slots, rx ring ...`, and `worker up`, then uses the three-phase round
+only when two or more decode slots are in flight; a single slot uses the unchanged serial path. Unset or `0`:
+no buffers, no worker, and the engine is byte-identical.
+
+`HY4_SP_PREFILL=1` (opt-in, default off, only with `HY4_SPLITPIPE=1`) enables prefill chunk pipelining with
+per-slot pinned Engram staging; a chunk-sized receive ring that does not fit falls back to decode-sized and keeps
+decode SplitPipe working. `HY4_SPLITPIPE_PROF=1` adds `sp_pro`, `sp_s0`, `sp_s1`, `sp_wait`, `sp_round` and
+`sp_rounds` to `STAT` and the dashboard. `HY4_HIT_BREAKDOWN=1` (independent opt-in) adds `hit_real`, `hit_swap`,
+`hit_mem` and `mem_cpu` (shares of all routed picks) to `STAT` and the dashboard. Both switches are off by
+default, leave `STAT` unchanged when off, and are display/statistics only.
 
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
