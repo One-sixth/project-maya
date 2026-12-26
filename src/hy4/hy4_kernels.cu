@@ -8119,14 +8119,19 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
                           //  that does not - the misses' scores fall as the victims' rise)
         const int m = miss_e[tid];
         unsigned long long dst = 0ull;
-        if (cache && tid < n_vict && tid < kMaxWin * 16 && sc[m] > sc[vict_e[tid]]) {
+        // (opt-in admission gate: a miss takes a victim's slot only when it is hotter by ratio/margin.
+        //  ratio=1, margin=0 -> the original sc[m] > sc[victim], byte-identical.)
+        const bool eligible = cache && tid < n_vict && tid < kMaxWin * 16;
+        const bool take = eligible && sc[m] > sc[vict_e[tid]] * fl.admit_ratio + fl.admit_margin;
+        if (take) {
             const int v = vict_e[tid], sl = fl.slot[v];
             fl.slot[v] = -1;
             fl.slot[m] = sl;
             fl.owner[sl] = m;
             dst = (unsigned long long) (fl.vram + (size_t) sl * fl.blob);
             atomicAdd(&n_adm, 1);
-        } else if (!ahead) {   // (a guess the cache does not take: not copied)
+        } else if (!ahead && !(fl.admit_inplace && eligible)) {
+            // (HY4_FETCH_ADMIT_INPLACE: a miss the gate refused reads its expert where it lies, no staging copy)
             const int k = atomicAdd(&n_stage, 1);
             if (k < fs.n_stage) dst = (unsigned long long) (fs.stage + (size_t) k * fl.blob);
         }

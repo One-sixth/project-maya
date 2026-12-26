@@ -5198,6 +5198,9 @@ struct Model::Impl {
 #endif
     const int pf_bits = pf_mode > 0 ? pf_mode : 15;
     const int pf_blocks_env = std::getenv("HY4_PF_BLOCKS") ? std::atoi(std::getenv("HY4_PF_BLOCKS")) : 0;
+    // basalt-style L2 read-ahead for the layer split (tp<=1): while a MoE layer waits for its CPU-lane rows, the card
+    // reads the next layer's attention weights into L2 on the prefetch stream, so those GEMVs hit cache. Off by default.
+    const bool l2_ra = std::getenv("HY4_L2_RA") && std::atoi(std::getenv("HY4_L2_RA")) == 1;
     const bool pf_attn_early = !(std::getenv("HY4_PF_ATTN_EARLY") && std::atoi(std::getenv("HY4_PF_ATTN_EARLY")) == 0);
     static size_t mat_bytes(const Mat& m) { return m.w ? m.ld * (size_t) m.n * (size_t) std::max(1, m.batch) : 0; }
     // (queued on the member's prefetch stream, started when what its main stream holds so far is done; the matrices in
@@ -5281,6 +5284,32 @@ struct Model::Impl {
         pf_queue(gp, {a ? &n.q_a : nullptr, a ? &n.kv_a : nullptr, a ? &n.gate : nullptr, a && n.ix ? &n.ix_k : nullptr,
                       b ? &n.q_b : nullptr, (b && n.ix && !skip_ixqb) ? &n.ix_q_b : nullptr, b ? &n.k_b : nullptr,
                       b ? &n.v_b : nullptr, b ? &n.wo : nullptr}, after, first);
+    }
+    // Layer-split L2 read-ahead (HY4_L2_RA, off by default): a MoE layer's CPU-lane rows leave this card idle; read the
+    // next layer's attention weights into L2 meanwhile, so the GEMVs that follow hit cache.  Reuses the TP prefetch
+    // path; the split cap is set once from the card's L2 size (7/12, basalt's 56 MB ceiling) since pf_probe only runs
+    // for tensor parallel.  Reads alone: no output or arithmetic changes.  Called only on the layer's own GPU.
+    void ra_attn_split(const Layer& l, Gpu& gp, int T) {
+        if (!l2_ra || tp > 1 || gp.s5 == nullptr || gp.pf_sink == nullptr || T > W) return;
+        if (l.il + 1 >= g.n_layer) return;
+        const Layer& n = L[(size_t) l.il + 1];
+        if (n.il != l.il + 1 || n.gpu != l.gpu) return;   // same GPU only (L2 is per-card); cross-card is a later step
+        if (gp.pf_cap == 0) {                             // set once: L2 * 7/12, capped at basalt's 56 MB
+            int l2b = 0;
+            if (cudaDeviceGetAttribute(&l2b, cudaDevAttrL2CacheSize, gp.dev) != cudaSuccess || l2b <= 0)
+                return;                                    // unknown L2: rather skip than overrun it (P2-2)
+            uint64_t cap = std::min<uint64_t>(56ull << 20, ((uint64_t) l2b * 7 / 12) & ~15ull);
+            gp.pf_cap = (size_t) cap;
+            int sm = 0;
+            if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, gp.dev) != cudaSuccess) sm = 16;
+            gp.pf_blocks = pf_blocks_env > 0 ? pf_blocks_env : std::max(8, std::min(32, sm));
+        }
+        if (gp.pf_cap == 0) return;
+        const size_t E = (size_t) g.n_embd;
+        const std::initializer_list<PfSmall> first = {{n.attn_norm, E}, {n.q_a_norm, (size_t) g.q_lora},
+                                                      {n.kv_a_norm, (size_t) g.kv_lora}, {n.sinks, (size_t) n.H}};
+        // largest attention GEMV weights first (pf_queue cuts at pf_cap in order): gate, output, then q/kv a, indexer.
+        pf_queue(gp, {&n.gate, &n.wo, &n.q_a, &n.kv_a, n.ix ? &n.ix_k : nullptr}, nullptr, first);
     }
     // An Engram layer of a tensor-parallel member's token window: its lookup rows, their norm and their GEMV (25 MB of
     // weights every member reads, and nothing of the layer's state) go on the side stream behind the layer before's FFN
@@ -6128,7 +6157,7 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&gp.evg, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&gp.eve, cudaEventDisableTiming));
         }
-        if (!only_bytes && !gp.s5 && pf_mode != 0) {
+        if (!only_bytes && !gp.s5 && (pf_mode != 0 || l2_ra)) {
             CK(cudaStreamCreateWithFlags(&gp.s5, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&gp.evp, cudaEventDisableTiming));
             void* sink = nullptr;
@@ -10913,6 +10942,8 @@ struct Model::Impl {
         cudaEvent_t pe0 = nullptr, pe1 = nullptr;
         double p_host = 0, p_gpu = 0, p_wall = 0;
         long long p_tok = 0;
+        float admit_ratio = 1.0f, admit_margin = 0.0f;  // cache admission gate: sc[miss] > sc[victim]*ratio + margin
+        bool admit_inplace = false;  // (opt-in) a gated miss reads its expert in place instead of a staging copy
     } fx;
     static int fetch_parse(const std::string& v, int& k) {
         if (v.empty() || v == "0" || v == "off") return 0;
@@ -11360,6 +11391,9 @@ struct Model::Impl {
         fx.ahead = num("HY4_FETCH_AHEAD", 0.0) != 0.0;
         if (hs_host_fetch) { fx.ahead = false; fx.k = 0; }
         fx.decay = (float) std::exp(-1.0 / std::max(1.0, num("HY4_FETCH_HORIZON", 256.0)));
+        fx.admit_ratio = (float) num("HY4_FETCH_ADMIT_RATIO", 1.0);
+        fx.admit_margin = (float) num("HY4_FETCH_ADMIT_MARGIN", 0.0);
+        fx.admit_inplace = num("HY4_FETCH_ADMIT_INPLACE", 0.0) != 0.0;
         std::vector<Layer*> ls;
         size_t blob = 0;
         long long n_vram = 0;
@@ -11699,6 +11733,9 @@ struct Model::Impl {
         fl.blob = l.blob;
         fl.n_res = l.n_res;
         fl.n_exp = g.n_expert;
+        fl.admit_ratio = fx.admit_ratio;
+        fl.admit_margin = fx.admit_margin;
+        fl.admit_inplace = fx.admit_inplace;
         if (l.fx_own) {   // host-backed helper: only this unit's owned experts are resolved here
             fl.own = l.fx_own;
             fl.unit = 0;
@@ -11731,6 +11768,9 @@ struct Model::Impl {
         fl.blob = nl.blob;
         fl.n_res = nl.n_res;
         fl.n_exp = g.n_expert;
+        fl.admit_ratio = fx.admit_ratio;
+        fl.admit_margin = fx.admit_margin;
+        fl.admit_inplace = fx.admit_inplace;
         k::FetchScratch& fa = gp.fxa[nl.il & 1];
         k::fetch_resolve(gp.fx_ids, T, g.n_used, fl, fa, -1, true, fx.decay, gp.s, true);
         CK(cudaEventRecord(gp.fx_ev2, gp.s));
@@ -14388,6 +14428,9 @@ struct Model::Impl {
                         if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e))
                             S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
                     }
+                if (l2_ra && !dump && !inject && T <= W && batch_n == 0 &&
+                    !pp_live.load(std::memory_order_relaxed))
+                    ra_attn_split(l, gp, T);   // fill the idle card with next layer's attention weights
                 if (S.lane_entries.empty() || tp_ffn0_skip_zero_miss(tp_ffn0_fast, S.lane_entries.empty())) {
                     if (T > W && S.route_side == 0) route_add(l, 0, 0.0, 0.0);
                     S.route_side = -1;

@@ -228,11 +228,13 @@ struct FetchLayer {
                                  //  lowest scored expert not picked in the window when it scores higher)
     const unsigned long long* hptr = nullptr;   // [n_exp] each expert's blob in pinned RAM, as this GPU addresses it
     uint8_t* vram = nullptr;     // the layer's VRAM slots
+    float admit_ratio = 1.0f, admit_margin = 0.0f;   // a miss takes a slot only if sc[miss] > sc[victim]*ratio + margin
+    bool admit_inplace = false;                       // (opt-in) a gated miss reads its expert in place instead of a staging copy
     const int* own = nullptr;    // [n_exp] host-backed helper: each expert's owner unit (-1: none here); null: no filter
     int unit = 0;                // this unit's id; here = (own == nullptr || own[e] == unit)
     size_t blob = 0;
     int n_res = 0, n_exp = 0;
-};
+};                                                    // (HY4_FETCH_ADMIT_RATIO/_MARGIN/_INPLACE; 1/0/off = the original sc[miss] > sc[victim])
 struct FetchScratch {
     unsigned long long* eptr = nullptr;   // [n_exp] (out) the window's experts' blobs where this GPU reads them
     int* who = nullptr;                   // [kMaxWin][16] (out) 1: the entry is the CPU lane's
