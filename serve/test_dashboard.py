@@ -193,6 +193,22 @@ class Dashboard(unittest.TestCase):
         now = json.loads(self.req("GET", "/metrics")[2])["tiers"]["now"]
         self.assertEqual((now["draft_acc"], now["draft_off"], now["disk_gb"]), (124.0, 200.0, 31.4))
 
+    def test_stat_clamps_rewound_hy4_counters(self):
+        # (monitor guard) a delta-counter rewind (SplitPipe fence merge / warmup rollback) briefly prints negative
+        # cpu/engram_ms or vram_hit > 1; clamp only those counters so the Monitor never renders a negative reading
+        class Stub:
+            pass
+        eng = Stub()
+        StrataEngine._parse_stat(eng, "STAT tok_s=31.20 vram_hit=1.37 cpu=-2.5 engram_ms=-0.07 "
+                                      "draft_acc=124 draft_off=200 note=ok")
+        self.assertEqual((eng.stat["cpu"], eng.stat["engram_ms"], eng.stat["vram_hit"]), (0.0, 0.0, 1.0))
+        self.assertEqual((eng.stat["tok_s"], eng.stat["draft_acc"], eng.stat["note"]), (31.2, 124.0, "ok"))
+        StrataEngine._parse_stat(eng, "STAT vram_hit=-0.25 cpu=4.5 engram_ms=0.42")
+        self.assertEqual((eng.stat["cpu"], eng.stat["engram_ms"], eng.stat["vram_hit"]), (4.5, 0.42, 0.0))
+        self.engine.stat = dict(eng.stat)
+        now = json.loads(self.req("GET", "/metrics")[2])["tiers"]["now"]
+        self.assertEqual((now["cpu"], now["engram_ms"], now["vram_hit"]), (4.5, 0.42, 0.0))
+
     def test_requests_carry_the_drafts_offered_and_kept(self):
         # the page's last-answer acceptance: the engine's DONE counts reach the request row, None when it reported none
         self.engine.last = None
@@ -859,22 +875,47 @@ const st = await import(web + "/state.js"), sv = await import(web + "/server.js"
 
 @unittest.skipUnless(__import__("shutil").which("node"), "Node.js is not installed")
 class PageLogic(unittest.TestCase):
-    def node(self, body, fields=False):
-        # (fields: models.js's fieldsOf exported too - from a copy of the page, as serve/test_glm_dsa_models.py does)
+    def node(self, body, fields=False, extra=None):
+        # (fields: models.js's fieldsOf exported too - from a copy of the page, as serve/test_glm_dsa_models.py does;
+        #  extra=(file, symbol): another page module's symbol exported from a copy)
         import shutil
         import subprocess
         with tempfile.TemporaryDirectory() as d:
             web = ROOT / "serve" / "web"
-            if fields:
+            if fields or extra:
                 web = shutil.copytree(web, Path(d) / "web")
-                with open(web / "models.js", "a", encoding="utf-8") as f:
-                    f.write("\nexport {fieldsOf};\n")
+                if fields:
+                    with open(web / "models.js", "a", encoding="utf-8") as f:
+                        f.write("\nexport {fieldsOf};\n")
+                if extra:
+                    with open(web / extra[0], "a", encoding="utf-8") as f:
+                        f.write(f"\nexport {{{extra[1]}}};\n")
             p = Path(d) / "t.mjs"
             p.write_text(PAGE_STUBS + body, encoding="utf-8")
             r = subprocess.run(["node", str(p), web.resolve().as_uri()], capture_output=True, encoding="utf-8",
                                timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+    def test_prefill_shows_peak_and_whole_request_avg(self):
+        # the big Prefill figure is this reading's peak (first chunk); the whole-request mean sits beside it,
+        # labelled Avg so checkpoint saves on long prompts don't read as a speed change
+        got = self.node("""
+const {Throughput} = await import(web + "/monitor.js");
+const text = (x) => typeof x === "string" ? x : Array.isArray(x) ? x.map(text).join("")
+  : x && x.props ? text(x.props.children) : "";
+const titles = (x) => x && x.props
+  ? [x.props.title, ...(Array.isArray(x.props.children) ? x.props.children : [x.props.children]).flatMap(titles)] : [];
+const base = {live: {state: "idle"}, tiers: {now: {}}, history: {tok_s: [], prefill_tok_s_mean: []}, totals: {}};
+const withAvg = Throughput({m: {...base, requests: [{prefill_tok_s: 742.6}]}});
+const noAvg = Throughput({m: {...base, requests: [{prompt_tokens: 64000, prompt_ms: 1000}]}});
+console.log(JSON.stringify({shown: text(withAvg), titles: titles(withAvg), none: text(noAvg).includes("Avg –")}));""",
+                        extra=("monitor.js", "Throughput"))
+        self.assertIn("Avg 743 tok/s", got["shown"])
+        self.assertTrue(any(isinstance(t, str) and "whole-request average" in t.lower() and "checkpoint saves" in t
+                            and "peak" in t.lower() for t in got["titles"]))
+        self.assertTrue(got["none"])
 
     def test_glm53_keeps_its_own_chat_defaults(self):
         # GLM-5.3 (744B, "glm-5.3") and GLM-5.3-Flash shared "maya.sampling" before v1.1.59: the 744B gets its own

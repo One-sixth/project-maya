@@ -2045,6 +2045,16 @@ class StrataEngine:
                 st[k] = float(v)
             except ValueError:
                 st[k] = v
+        # (monitor guard) an engine's delta counter can rewind between requests
+        # (SplitPipe fence merge / warmup rollback), briefly printing negative
+        # cpu/engram_ms or vram_hit > 1.  Clamp only these two counters (the ones
+        # Hy4's STAT can rewind) so a stale/odd reading never renders a negative
+        # number on the web page; other engines' fields stay byte-identical.
+        for k in ("cpu", "engram_ms"):
+            if isinstance(st.get(k), float) and st[k] < 0:
+                st[k] = 0.0
+        if isinstance(st.get("vram_hit"), float):
+            st["vram_hit"] = min(1.0, max(0.0, st["vram_hit"]))
         st["time"] = time.time()
         self.stat = st
         hist = getattr(self, "stat_history", None)

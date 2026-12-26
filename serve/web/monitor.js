@@ -103,9 +103,12 @@ function Throughput({m}) {
           ${/* the peak beside the live Decode (below it on a phone), small: a reference, not a second headline */ ""}
           <span class="speed__peak num" title=${peak ? `The highest decode speed since Maya started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
               : "The highest decode speed since Maya started. Live speeds and finished answers count, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}</span></div></div>
-      <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading.">
+      <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. The big number is the peak rate of this reading (its first chunk); the whole-request average is shown beside it for comparison - checkpoint saves on long prompts make the average lower.">
         <span class="speed__label"><i class="key key--dash"></i>Prefill · ${pwhat}</span>
-        <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span></div></div>
+        <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span>
+          ${/* the two prefill figures are different windows, not a speed change: label the whole-request mean */ ""}
+          <span class="speed__peak num" title=${last && last.prefill_tok_s != null ? `Whole-request average of the last finished request, including 16K checkpoint saves: ${fmt(last.prefill_tok_s)} tok/s. The big number is this reading's peak (first chunk).`
+              : "Whole-request average of the last finished request, including 16K checkpoint saves; the big number is this reading's peak."}>Avg ${last && last.prefill_tok_s != null ? `${fmt(last.prefill_tok_s)} tok/s` : "–"}</span></div></div>
     </div>
     <div class=${`spark-wrap${a || b ? "" : " is-empty"}`}>
       <svg class="spark spark--hero" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
