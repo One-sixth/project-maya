@@ -45,6 +45,28 @@ export function setAblate(on) {
   if (c.messages.length) persist(c);
   emit();
 }
+// LoRA GGUF adapter (GEN lora=0|1): same explicit-pick discipline as ablate so the sidebar's live
+// `lora default` and the model's own default decide when this chat has not picked a switch.
+export const loraExplicitOf = (c = S.current) => {
+  const l = S.health.lora || {};
+  if (!l.available) return null;
+  if (c && typeof c.lora === "boolean" && c.loraFor === modelId()) return c.lora;
+  return null;
+};
+export const loraOf = (c = S.current) => {
+  const explicit = loraExplicitOf(c);
+  if (explicit !== null) return explicit;
+  const l = S.health.lora || {};
+  return l.available ? !!l.default : null;
+};
+export function setLora(on) {
+  const c = S.current;
+  if (!c) return;
+  c.lora = !!on;
+  c.loraFor = modelId();
+  if (c.messages.length) persist(c);
+  emit();
+}
 export function setThinking(level) {
   const c = S.current;
   c.thinking = level;
@@ -429,6 +451,8 @@ export async function answer(resumeJob = null) {
     if (P.max) body.max_tokens = +P.max;
     const abl = ablateOf(chat);                    // (only with a direction loaded: else the body as before)
     if (abl !== null) body.ablate = abl;
+    const lor = loraExplicitOf(chat);              // (only a chat's own pick goes on the wire; else live/config default decides)
+    if (lor !== null) body.lora = lor;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)

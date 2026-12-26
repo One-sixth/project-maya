@@ -143,7 +143,9 @@
 
 namespace {
 
-using mm3::sample::Req;
+struct Req : mm3::sample::Req {
+    int lora = -1;   // -1 default (off unless --lora-default 1), 0 off, 1 on; invalid values rejected by parse_gen
+};
 
 std::vector<int> parse_ids(const std::string& a) {
     std::string src = a;
@@ -510,6 +512,7 @@ struct Lines {
 bool parse_gen(const std::string& line, Req& r) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     std::istringstream is(line.substr(geni ? 5 : 4));
+    r.lora = -1;
     if (!(is >> r.max_new)) return false;
     for (std::string tok; is >> tok;) {
         const size_t eq = tok.find('=');
@@ -535,6 +538,11 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
+        else if (k == "lora") {
+            if (v == "0") r.lora = 0;
+            else if (v == "1") r.lora = 1;
+            else return false;
+        }
         else if (k == "rid") r.rid = std::atoi(v.c_str());   // (PR2) --parallel: every request's line carries its id
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         // (keys this engine does not use are taken and ignored)
@@ -1484,7 +1492,7 @@ struct Slots {
         int64_t keep = 0;                            // (its rings' rows: positions [n - keep, n))
         std::shared_ptr<std::vector<uint8_t>> data;  // (RAM; null: the file)
         std::vector<Held> pics;
-        bool ablated = false;
+        int tag = 0;                 // bit 0: ablated, bit 1: lora
     };
     static constexpr uint64_t kMeta = 0x3154454d34594855ull;   // "UHY4MET1"
     hy4::Model& m;
@@ -1496,7 +1504,7 @@ struct Slots {
     std::string dir;
     std::vector<Slot> list;
     uint64_t clock = 0, seq = 0;
-    std::string id_plain, id_abl;   // (the model's slot identities: plain and ablated)
+    std::string ids[4];             // (the model's slot identities: base + ablate + lora + ablate&lora)
 
     explicit Slots(hy4::Model& model) : m(model) {}
 
@@ -1541,7 +1549,7 @@ struct Slots {
 
     // the .meta beside a .bin: what choosing a slot needs (its tokens, its rings' rows, its pictures) without its rows
     bool meta_write(const std::string& path, const Slot& s) const {
-        const std::string& sid = s.ablated ? id_abl : id_plain;
+        const std::string& sid = (s.tag >= 0 && s.tag < 4 && !ids[s.tag].empty()) ? ids[s.tag] : ids[0];
         std::vector<uint8_t> b;
         auto put = [&](uint64_t v) { b.insert(b.end(), (uint8_t*) &v, (uint8_t*) &v + 8); };
         put(kMeta);
@@ -1580,9 +1588,11 @@ struct Slots {
         uint64_t magic = 0, idn = 0, nt = 0, kp = 0, np = 0;
         if (!get(magic) || magic != kMeta || !get(idn) || off + idn > b.size()) return false;
         const std::string sid((const char*) b.data() + off, (size_t) idn);
-        if (sid == id_plain) s.ablated = false;
-        else if (!id_abl.empty() && sid == id_abl) s.ablated = true;
-        else return false;
+        int found = -1;
+        for (int t = 0; t < 4; ++t)
+            if (!ids[t].empty() && sid == ids[t]) { found = t; break; }
+        if (found < 0) return false;
+        s.tag = found;
         off += (size_t) idn;
         if (!get(s.bytes) || !get(nt) || nt == 0 || (int64_t) nt > m.max_ctx() || off + 4 * nt > b.size()) return false;
         s.tokens.assign((size_t) nt, 0);
@@ -1666,8 +1676,10 @@ struct Slots {
             note("the folder " + dir + " cannot be made: conversations are not kept");
             return;
         }
-        id_plain = m.slot_identity_for(false);
-        id_abl = m.ablate_loaded() ? m.slot_identity_for(true) : std::string();
+        ids[0] = m.slot_identity_for(false, false);
+        ids[1] = m.ablate_loaded() ? m.slot_identity_for(true, false) : std::string();
+        ids[2] = m.lora_loaded() ? m.slot_identity_for(false, true) : std::string();
+        ids[3] = (m.ablate_loaded() && m.lora_loaded()) ? m.slot_identity_for(true, true) : std::string();
         struct Found {
             std::filesystem::file_time_type t;
             Slot s;
@@ -1742,9 +1754,9 @@ struct Slots {
         uint64_t idn = 0, kp = 0;
         std::memcpy(&idn, buf->data() + 8, 8);
         std::memcpy(&kp, buf->data() + 16 + idn + 8, 8);
-        const bool cur_abl = m.ablating();
+        const int cur_tag = (m.ablating() ? 1 : 0) | (m.lora_on_cur() ? 2 : 0);
         for (size_t i = list.size(); i-- > 0;)   // (the older states this one continues: superseded)
-            if (list[i].ablated == cur_abl && list[i].tokens.size() <= state.size() &&
+            if (list[i].tag == cur_tag && list[i].tokens.size() <= state.size() &&
                 std::equal(list[i].tokens.begin(), list[i].tokens.end(), state.begin()))
                 drop(i);
         Slot s;
@@ -1753,7 +1765,7 @@ struct Slots {
         s.used = ++clock;
         s.keep = (int64_t) kp;
         s.data = buf;
-        s.ablated = cur_abl;
+        s.tag = cur_tag;
         for (const Held& h : held)
             if (h.start < (long long) state.size()) s.pics.push_back(h);
         list.push_back(std::move(s));
@@ -1776,7 +1788,7 @@ struct Slots {
     // the kept conversation this prompt continues the furthest - past `floor` (what the caches' own conversation gives
     // it) - into the caches: its usable length (state and held then its own; 0: none taken, the caches as they were;
     // lost: a load that failed and left the caches empty)
-    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, bool want_abl, size_t floor,
+    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, int want_tag, size_t floor,
                 std::vector<int>& state, std::vector<Held>& held, bool& dirty, bool& lost) {
         lost = false;
         if (!on || ids.size() < 2) return 0;
@@ -1784,7 +1796,7 @@ struct Slots {
         size_t best = list.size(), len = floor;
         for (size_t i = 0; i < list.size(); ++i) {
             const Slot& s = list[i];
-            if (s.ablated != want_abl) continue;
+            if (s.tag != want_tag) continue;
             const size_t n = s.tokens.size(), lim = std::min(n, ids.size() - 1);
             size_t c = 0;
             while (c < lim && s.tokens[c] == ids[c]) ++c;
@@ -1924,6 +1936,7 @@ struct ConvState {
     std::vector<Held>  held;                  // :1275 the pictures in the caches
     bool               dirty = false;        // :1274 caches' conversation changed since put/take
     bool               ablated = false;      // whether `state` in the caches was computed with ablation on
+    bool               lora = false;         // whether `state` in the caches was computed with LoRA on
     Req                r;                     // :1302 this request
     std::vector<Pic>   pics;                  // :1308 this request's pictures
     std::string        err;                   // :1286 cross-stage scratch error string (per slot at N>1)
@@ -2002,7 +2015,7 @@ static void begin_decode(ConvState& cs, hy4::Model& m, std::vector<float>& lg,
 enum PrefillStep { PF_OK = 1, PF_EARLY = 0 };
 static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
                          std::vector<float>& lg, std::string& err, bool abl_default,
-                         const std::string& pack) {
+                         const std::string& pack, bool lora_default = false) {
     // aliases: bind every ConvState field to its original local name (body stays verbatim)
     std::vector<int>&  state  = cs.state;
     std::vector<Held>& held   = cs.held;
@@ -2016,10 +2029,12 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
     bool&              cancel = cs.cancel;
         t0 = now() * 1e3;
         const bool want_abl = m.ablate_loaded() && (r.ablate >= 0 ? r.ablate != 0 : abl_default);
-        const bool abl_changed = m.ablate_loaded() && !state.empty() && want_abl != cs.ablated;
+        const bool want_lora = m.lora_loaded() && (r.lora >= 0 ? r.lora != 0 : lora_default);
+        const bool ctrl_changed = (m.ablate_loaded() && !state.empty() && want_abl != cs.ablated) ||
+                                  (m.lora_loaded() && !state.empty() && want_lora != cs.lora);
         // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
         from = 0;
-        if (!abl_changed) {
+        if (!ctrl_changed) {
             while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
             // (a picture before `from` in either the state or the request must be in both, at the same place)
             for (const Held& q : held)
@@ -2034,9 +2049,9 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
         // (MAYA_HY4_SLOT_KEEP: a prompt that does not continue the caches' conversation sets it aside - before a restore
         //  point changes the rings -, and the kept one it continues the furthest - further than the caches' own or the
         //  restore point - is taken back: only its new tokens are read)
-        const bool slot_switch = slots.on && (abl_changed || !(!state.empty() && from == state.size() && state.size() < r.ids.size()));
+        const bool slot_switch = slots.on && (ctrl_changed || !(!state.empty() && from == state.size() && state.size() < r.ids.size()));
         if (slot_switch) slots.put(state, held, dirty);
-        m.set_ablate(want_abl);
+        m.ctrl_begin_request(-1, want_abl, want_lora);
         m.set_swa_replay(-1, -1);   // (M8) drop any previous request's replay window
         cs.swa_hi = 0;
         // (M4) unified admit arbiter: live -> RAM weak -> disk catalog -> hy4_snap restore point.
@@ -2073,13 +2088,15 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             std::vector<Held> want;
             for (const Pic& x : pics) want.push_back({x.start, x.hash});
             bool lost = false;
-            const size_t back = slots.take(r.ids, want, want_abl, from, state, held, dirty, lost);
+            const int want_tag = (want_abl ? 1 : 0) | (want_lora ? 2 : 0);
+            const size_t back = slots.take(r.ids, want, want_tag, from, state, held, dirty, lost);
             if (back > 0) from = back;
             else if (lost) from = 0;
         }
         cs.ablated = want_abl;
         if (cs.swa_hi) state.assign(r.ids.begin(), r.ids.begin() + (long) from);
         else state.resize(from);
+        cs.lora = want_lora;
         held.clear();
         {
             std::vector<hy4::Model::Image> rows;
@@ -2534,6 +2551,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
     const bool abl_default = m.ablating();
     if (m.ablate_loaded()) std::printf("INFO ablate=1 ablate_default=%d\n", abl_default ? 1 : 0);
+    const bool lora_default = m.lora_loaded() && m.lora_default() != 0;
+    if (m.lora_loaded()) std::printf("INFO lora=1 lora_default=%d\n", lora_default ? 1 : 0);
     Slots slots(m);
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
     std::printf("READY %lld stop\n", (long long) m.max_ctx());
@@ -2591,7 +2610,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         // (PR2) prompt path, then decode -- same single loop as mainline v1.2.30
-        if (!prefill_step(cs, m, slots, in, lg, err, abl_default, pack)) continue;
+        if (!prefill_step(cs, m, slots, in, lg, err, abl_default, pack, lora_default)) continue;
         // (PR2-2b) begin_decode was the old decode_round entry; N=1 calls it once here (same order/values).
         begin_decode(cs, m, lg, counter, n_draft, floor0, n_more, sure, need, la);
         decode_round(cs, m, in, lg, err, counter, eos, n_draft, floor0, n_more, sure, need, la, -1);   // rounds<0 = run to end
@@ -2628,6 +2647,8 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
     const bool abl_default = m.ablating();
     if (m.ablate_loaded()) std::printf("INFO ablate=1 ablate_default=%d\n", abl_default ? 1 : 0);
+    const bool lora_default = m.lora_loaded() && m.lora_default() != 0;
+    if (m.lora_loaded()) std::printf("INFO lora=1 lora_default=%d\n", lora_default ? 1 : 0);
     std::printf("INFO parallel=%d\n", N);
     if (std::getenv("MAYA_HY4_SLOT_KEEP"))   // (Slots::start is not run for N>1: the kept conversations are off)
         std::printf("NOTE MAYA_HY4_SLOT_KEEP: off with --parallel N (each conversation holds its own state)\n");
@@ -2803,7 +2824,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 done = true;
             }
             if (!done) {
-                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default, pack)) done = true;
+                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default, pack, lora_default)) done = true;
                 else {
                     begin_decode(s.cs, m, s.lg, counter, n_draft, floor0, n_more, sure, need, la);
                     s.begun = true;
@@ -2822,6 +2843,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             int nl = 0;
             int64_t pos = 0;
             bool ablated = false;
+            bool lora = false;
         };
         std::vector<ReadySlot> batch_cand;
         std::vector<int> single_cand;
@@ -2892,13 +2914,13 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 if (cs.in_think) room2 = std::min<long long>(room2, cs.r.think_budget - cs.produced);
                 if (cs.in_think && in.wrap.load()) room2 = 0;
                 const int nl = cs.lk.propose(room2);
-                batch_cand.push_back({(int) i, nl, pos, m.ablate_loaded() && cs.ablated});
+                batch_cand.push_back({(int) i, nl, pos, m.ablate_loaded() && cs.ablated, m.lora_loaded() && cs.lora});
             }
-            // Group batch_cand by ablated flag so per-slot --ablate stays 100% isolated.
-            for (int abl_v = 0; abl_v < 2; ++abl_v) {
+            // Group batch_cand by (ablated, lora) so per-slot control switches stay 100% isolated.
+            for (int tag_v = 0; tag_v < 4; ++tag_v) {
                 std::vector<ReadySlot> grp;
                 for (const auto& rc : batch_cand)
-                    if ((rc.ablated ? 1 : 0) == abl_v) grp.push_back(rc);
+                    if (((rc.ablated ? 1 : 0) | (rc.lora ? 2 : 0)) == tag_v) grp.push_back(rc);
                 if (grp.empty()) continue;
                 const int V = m.vocab();
                 for (size_t off = 0; off < grp.size(); ) {
@@ -2916,6 +2938,9 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                         ensure_lg_batch(B);
                         lg_ptr = lg_batch.data();
                     }
+                    const ReadySlot& g0 = grp[off];
+                    m.set_ablate(g0.ablated);
+                    m.set_slot_lora(g0.idx, g0.lora);
                     std::string berr;
                     const bool ok = m.forward_batch(bslots, B, lg_ptr, berr);
                     for (int b = 0; b < B; ++b) {
@@ -2965,6 +2990,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             m.sync_all();
             m.seq_bind(idx);
             if (m.ablate_loaded()) m.set_ablate(s.cs.ablated);
+            if (m.lora_loaded()) m.set_lora_on(s.cs.lora);
             t_rid = s.rid;
             s.cs.err.clear();
             const DecodeRound dr = decode_round(s.cs, m, in, s.lg, s.cs.err, counter, eos,
@@ -3681,6 +3707,7 @@ int hy4_main_impl(int argc, char** argv) {
     int kv_stream = -1;  // --kv-streaming on: the indexed layers' rows beyond --kv-resident positions in host memory
                          // (auto, the default: where the context or more experts need it - see Options::kv_streaming)
     long long kv_res_arg = 0;
+    bool lora_file_set = false, lora_scale_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -3861,6 +3888,38 @@ int hy4_main_impl(int argc, char** argv) {
             }
             o.ablate_default = v == "on" || v == "1";
         }
+        else if (a == "--lora" || a == "--lora-gguf") {
+            if (lora_file_set) {
+                std::fprintf(stderr, "--lora/--lora-gguf: only one adapter file is supported\n");
+                return 2;
+            }
+            o.lora_file = next();
+            if (o.lora_file.empty()) {
+                std::fprintf(stderr, "%s: a non-empty file path is required\n", a.c_str());
+                return 2;
+            }
+            lora_file_set = true;
+        }
+        else if (a == "--lora-scale") {
+            const std::string v = next();
+            char* end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            if (!end || *end != '\0' || !std::isfinite(d) || d < 0.0 ||
+                d > (double) std::numeric_limits<float>::max()) {
+                std::fprintf(stderr, "--lora-scale: finite value >= 0 expected\n");
+                return 2;
+            }
+            o.lora_scale = (float) d;
+            lora_scale_set = true;
+        }
+        else if (a == "--lora-default") {
+            const std::string v = next();
+            if (v != "0" && v != "1" && v != "on" && v != "off") {
+                std::fprintf(stderr, "--lora-default: expected 0, 1, on or off\n");
+                return 2;
+            }
+            o.lora_default = (v == "1" || v == "on") ? 1 : 0;
+        }
         else if (a == "--encode-image") enc_rgb = next();
         else if (a == "--size") enc_size = next();
         else if (a == "--dump-image") enc_out = next();
@@ -3873,6 +3932,14 @@ int hy4_main_impl(int argc, char** argv) {
     if (o.ablate.empty() && (o.ablate_layer != 0 || o.ablate_scale != 0.0f)) {
         std::fprintf(stderr, "%s without --ablate FILE: nothing to project out\n",
                      o.ablate_layer != 0 ? "--ablate-layer" : "--ablate-scale");
+        return 2;
+    }
+    if (lora_scale_set && !lora_file_set) {
+        std::fprintf(stderr, "--lora-scale requires --lora/--lora-gguf FILE\n");
+        return 2;
+    }
+    if (lora_file_set && o.tp > 1) {
+        std::fprintf(stderr, "--lora is not supported with --tp>1 (writer a/b dims are full-width)\n");
         return 2;
     }
     if (o.pack.empty()) {
@@ -3900,7 +3967,8 @@ int hy4_main_impl(int argc, char** argv) {
         static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
                                       "--trace", "--images", "--kld-save", "--profile-out",
-                                      "--ablate", "--ablate-layer", "--ablate-scale", "--ablate-default"};
+                                      "--ablate", "--ablate-layer", "--ablate-scale", "--ablate-default",
+                                      "--lora", "--lora-gguf", "--lora-scale", "--lora-default"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {
@@ -3971,6 +4039,11 @@ int hy4_main_impl(int argc, char** argv) {
     // (page-locked: with the output head over several GPUs each one copies its rows' logits straight into it)
     const bool lg_pinned = hy4::Model::pin(logits.data(), logits.size() * sizeof(float));
     (void) lg_pinned;
+    const char* e1 = std::getenv("HY4_INJECT");
+    const char* e2 = std::getenv("HY4_DUMP");
+    if ((m.ablate_loaded() || m.lora_loaded()) && !(e1 && *e1) && !(e2 && *e2))
+        m.ctrl_begin_request(0, m.ablate_loaded() && m.ablating(),
+                             m.lora_loaded() && m.lora_default() != 0);   // loaded default for direct --ids/--gen
     const double t0 = now();
     if (!m.forward(ids.data(), (int) ids.size(), 0, 1, logits.data(), err)) {
         std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());

@@ -2208,7 +2208,14 @@ class StrataEngine:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
-        return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling)
+        return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling) + \
+            StrataEngine.lora_key(sampling)
+
+    @staticmethod
+    def lora_key(sampling: dict) -> str:
+        """` lora=0|1`: the Hy4 LoRA GGUF adapter switch, emitted only when the engine loaded an adapter."""
+        on = sampling.get("lora")
+        return f" lora={int(on)}" if isinstance(on, bool) else ""
 
     @staticmethod
     def ablate_key(sampling: dict) -> str:
@@ -3811,6 +3818,7 @@ class Service:
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
+        self.lora_default_override = None             # live sidebar LoRA toggle: bool, or None (startup/config default)
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -3954,6 +3962,35 @@ class Service:
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
 
+    def lora_loaded(self) -> bool:
+        """Whether the Hy4 engine reported a loaded LoRA GGUF adapter (INFO lora=1)."""
+        return str((getattr(self.engine, "info", None) or {}).get("lora", 0)).strip() not in (
+            "0", "", "None", "False", "false")
+
+    def lora_state(self) -> dict:
+        """LoRA adapter state for /health and /props: available, effective default and why it is not there."""
+        loaded = self.lora_loaded()
+        d = self.lora_default_override
+        if d is None:
+            d = self.shared.get("lora")
+        if d is None:
+            d = (self.sampling_defaults or {}).get("lora")
+        if d is None:
+            v = (getattr(self.engine, "info", None) or {}).get("lora_default", 0)
+            d = str(v).strip().lower() in ("1", "true", "on", "yes")
+        return {"available": loaded, "default": bool(loaded and d),
+                "why": "" if loaded else "no LoRA adapter loaded for this model"}
+
+    def set_lora_default(self, on: bool) -> dict:
+        """The sidebar's live LoRA default (no restart; an explicit request `lora` always wins)."""
+        if not isinstance(on, bool):
+            raise ValueError("lora default: true or false")
+        if not self.lora_loaded():
+            raise ValueError("lora: this model has no LoRA adapter loaded (--lora FILE)")
+        self.lora_default_override = bool(on)
+        print(f"[maya] lora default: {'on' if on else 'off'}", flush=True)
+        return self.lora_state()
+
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
@@ -3978,6 +4015,11 @@ class Service:
         if ablate is True and (getattr(self.engine, "info", None) or {}).get("ablate") != 1:
             raise ValueError("ablate: this model has no refusal direction loaded (the Models page: a direction file "
                              "for it, and the switch on)")
+        lora = req.get("lora")
+        if lora is not None and not isinstance(lora, bool):
+            raise ValueError("lora: true or false")
+        if lora is True and not self.lora_loaded():
+            raise ValueError("lora: this model has no LoRA adapter loaded (--lora FILE)")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
         ignore = req.get("ignore_eos")
@@ -4152,6 +4194,8 @@ class Service:
             return "asks for log-probabilities"
         if sampling.get("ablate", self.sampling_defaults.get("ablate")) is True:
             return "uses refusal ablation"
+        if sampling.get("lora", self.sampling_defaults.get("lora", self.lora_default_override)) is True:
+            return "uses a LoRA adapter"
         return None
 
     def engine_for(self, alone: str | None):
@@ -4177,6 +4221,7 @@ class Service:
                 print(f"[maya] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
+            self.lora_default_override = None           # engine restart: back to --lora-default/config default
             self.unloaded = False
             with self.status_lock:
                 self.last_request_at = time.time()
@@ -4302,6 +4347,7 @@ class Service:
                     self.engine.stop()
                 self.engine.set_context(n)
                 self.engine.restart()
+                self.lora_default_override = None
         else:                                            # the mock engine: nothing to start
             time.sleep(float(os.environ.get("MAYA_MOCK_RELOAD_S", "2")))
             self.engine.max_context = n
@@ -4530,6 +4576,11 @@ class Service:
             self.sampling_defaults = {k: v for k, v in self.sampling_defaults.items() if k != "ablate"}
             if models.ablate_default(new):
                 self.sampling_defaults["ablate"] = True
+        if running and "lora" in settings:     # (LoRA default saved on Models: clears any live sidebar override)
+            self.lora_default_override = None
+            self.sampling_defaults = {k: v for k, v in self.sampling_defaults.items() if k != "lora"}
+            if models.lora_default(new):
+                self.sampling_defaults["lora"] = True
         restarts = bool(running and out["changed"] and os.environ.get("MAYA_RESTART_ON_UPDATE"))
         if restarts:
             self._restart_into(p, "settings")
@@ -6359,10 +6410,26 @@ class Service:
 
     def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """run()'s answer, every event of it."""
+        req_lora = (sampling or {}).get("lora")    # explicit request value, before config/shared defaults are merged
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        # Independent LoRA adapter switch (Hy4 only): explicit request > live sidebar default >
+        # shared/config default > engine --lora-default.  Only emitted when the engine loaded an adapter.
+        if self.lora_loaded():
+            if isinstance(req_lora, bool):
+                sampling["lora"] = req_lora
+            elif self.lora_default_override is not None:
+                sampling["lora"] = bool(self.lora_default_override)
+            elif isinstance(self.shared.get("lora"), bool):
+                sampling["lora"] = bool(self.shared["lora"])
+            elif isinstance((self.sampling_defaults or {}).get("lora"), bool):
+                sampling["lora"] = bool(self.sampling_defaults["lora"])
+            else:
+                sampling.pop("lora", None)
+        else:
+            sampling.pop("lora", None)
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
@@ -8574,6 +8641,7 @@ def make_handler(svc: Service):
                                  # refusal ablation: the Chat's switch shows only with a direction loaded; its
                                  # starting position the model's default (the Models page's)
                                  "ablate": svc.ablate_state(),
+                                 "lora": svc.lora_state(),
                                  # GLM-5.3 (glm-dsa) alone: no vision tower at all - the page's attachments say so
                                  # (not "images are off": no setting turns them on)
                                  **({"text_only": True} if svc.text_only() else {}),
@@ -8743,6 +8811,21 @@ def make_handler(svc: Service):
                         return
                     self._json(200, out)
                     return
+                if path == "/api/lora-default":
+                    body = self._body()
+                    if not self._own_page("the lora default can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        if not isinstance(req, dict) or not isinstance(req.get("default"), bool):
+                            raise ValueError('send {"default": true} or {"default": false}')
+                        out = svc.set_lora_default(req["default"])
+                    except (TypeError, ValueError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, {"lora": out})
+                    return
+
                 if path == "/api/update":
                     self._update()
                     return
@@ -8904,6 +8987,7 @@ def make_handler(svc: Service):
             # Maya's refusal ablation: whether the engine has a direction loaded (the Chat's switch shows only then),
             # and the model's default for requests that leave `ablate` out (the Models page's)
             props["ablate"] = svc.ablate_state()
+            props["lora"] = svc.lora_state()
             self._json(200, props)
 
         def _own_page(self, what) -> bool:
@@ -9458,7 +9542,7 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
 
 
 SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max_tokens", "experimental_speed_projection",
-               "repetition_penalty", "frequency_penalty", "presence_penalty")
+               "lora", "repetition_penalty", "frequency_penalty", "presence_penalty")
 
 
 def clean_shared_defaults(d) -> dict:
@@ -9499,9 +9583,9 @@ def clean_shared_defaults(d) -> dict:
         elif key in ("frequency_penalty", "presence_penalty"):
             if not number or not -2 <= value <= 2:
                 raise ValueError(f"{key}: -2..2 (0 = off)")
-        elif key == "experimental_speed_projection":
+        elif key in ("experimental_speed_projection", "lora"):
             if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
+                raise ValueError(f"{key}: true or false")
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p", "min_p") or key.endswith("_penalty") else value
@@ -9608,6 +9692,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not isinstance(value, bool):
                 raise SystemExit(f"[maya] config sampling.ablate={value!r}: expected true or false (the refusal "
                                  "ablation default for requests that leave it out, when the model has a direction)")
+            out[key] = value
+        elif key == "lora":   # (the Models page's LoRA adapter default: requests without `lora` take it)
+            if not isinstance(value, bool):
+                raise SystemExit(f"[maya] config sampling.lora={value!r}: expected true or false (the default for "
+                                 "requests that leave it out, when the engine has a LoRA adapter)")
             out[key] = value
         else:
             print(f"[maya] config sampling.{key}={value!r}: unknown key, ignored", flush=True)

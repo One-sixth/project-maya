@@ -786,6 +786,11 @@ void row_topk_part(const float* x, int rows, int n, size_t ld, int i0, int top_k
 ///   y[t] -= scale * r * (r . y[t])
 /// One 256-thread block per row with a fixed-order tree sum (row-independent, bit-reproducible). T <= 0: no-op.
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
+/// LoRA rank-1 add on a writer's output: y[t][E] += scale * (x[t][K] . a[K]) * b[E] for t in [0,T).
+/// One 256-thread block per token, deterministic tree reduction; no scratch, no host sync (CUDA-graph safe).
+/// No-op when scale is not finite or 0, or T/K/E <= 0.
+void lora_add(float* y, const float* x, const float* a, const float* b, int T, int K, int E, float scale,
+              cudaStream_t s);
 /// (tests) hc_pre writes its mixes [T][2 hc] here too (null: not)
 void set_mix_out(float* p);
 /// A launch failure since the last call (printed); 0 none

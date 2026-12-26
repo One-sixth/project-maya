@@ -94,7 +94,8 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
-HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv", "parallel")
+HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv",
+            "parallel", "lora")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
@@ -722,11 +723,48 @@ def ablate_args(cfg: dict, args: list) -> list:
     return args
 
 
+def lora_file(cfg: dict) -> Path | None:
+    """The config's Hy4 LoRA GGUF adapter (--lora / --lora-gguf) when it is on disk."""
+    args = cfg.get("args") or []
+    for f in (flag(args, "--lora"), flag(args, "--lora-gguf")):
+        if not f:
+            continue
+        p = Path(str(f)).expanduser()
+        if p.is_file():
+            return p
+    return None
+
+
+def lora_choice(cfg: dict) -> dict:
+    """{"available": bool, "why": ...} - the Models page's LoRA default switch (Hy4 only)."""
+    if family(cfg) != "hy4":
+        return {"available": False, "why": "not available for this model"}
+    args = cfg.get("args") or []
+    if (_int(flag(args, "--tp"), 0) or 0) > 1:
+        return {"available": False, "why": "not with tensor parallel (--tp 1 offers it)"}
+    if lora_file(cfg) is None:
+        return {"available": False, "why": "no LoRA adapter file for this model (--lora FILE)"}
+    return {"available": True, "why": ""}
+
+
+def lora_default(cfg: dict) -> bool:
+    """The Models page's default for requests that leave `lora` out: --lora-default 1 / config sampling.lora."""
+    if family(cfg) != "hy4" or lora_file(cfg) is None:
+        return False
+    if (cfg.get("sampling") or {}).get("lora") is True:
+        return True
+    d = flag(cfg.get("args") or [], "--lora-default")
+    return d is not None and str(d).strip().lower() in ("1", "on", "true")
+
+
 def choices(cfg: dict) -> dict:
     """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC, and the
     refusal-ablation switch (ablate_choice)."""
     out = _choices(cfg)
     out["ablate"] = ablate_choice(cfg)
+    if family(cfg) == "hy4" and (flag(cfg.get("args") or [], "--lora") or
+                                 flag(cfg.get("args") or [], "--lora-gguf")):
+        out["lora"] = lora_choice(cfg)
     return out
 
 
@@ -816,6 +854,8 @@ def settings_of(cfg: dict) -> dict:
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    kv=flag(args, "--kv", "auto"),     # (the latent cache's rows: auto, the engine's default)
                    parallel=_int(flag(args, "--parallel"), 1))   # (--parallel: n conversations in one engine)
+        if flag(args, "--lora") or flag(args, "--lora-gguf"):
+            out["lora"] = lora_default(cfg)           # (only when the config loads an adapter)
         return out
     if family(cfg) == "ling":                          # (maya-ling's own defaults where the config names none)
         dr = ling_draft_of(args)
@@ -1041,6 +1081,21 @@ def apply(cfg: dict, settings: dict) -> dict:
         out["sampling"].pop("ablate", None)
     args = [str(a) for a in out.get("args") or []]
     args = set_flag(args, "--max-context", _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
+    # LoRA adapter's default (--lora-default / config sampling.lora; engine restart applies the flag).  The adapter
+    # file and --lora-scale are never rewritten here - a save only toggles the default for requests without `lora`.
+    if fam == "hy4" and "lora" in settings:
+        if not isinstance(s.get("lora"), bool):
+            raise ValueError("LoRA: on or off")
+        c = can.get("lora")
+        if s["lora"] and (c is None or not c["available"]):
+            raise ValueError("LoRA: " + (c["why"] if c else "no LoRA adapter file for this model (--lora FILE)"))
+        if s["lora"] != lora_default(cfg) or flag(args, "--lora-default") is not None:
+            args = set_flag(args, "--lora-default", "1" if s["lora"] else "0")
+        if isinstance(out.get("sampling"), dict):
+            if s["lora"]:
+                out["sampling"]["lora"] = True
+            else:
+                out["sampling"].pop("lora", None)
 
     gpus = s.get("gpus")
     # (at least one, but maya-qwen4moe on a PC with no GPU its build takes: the setup writes gpu: [] for that config -

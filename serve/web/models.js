@@ -353,6 +353,19 @@ function withAblate(tabs, m, d) {
   return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
 }
 
+// LoRA adapter's default for this model (requests that leave `lora` out; each chat and app can still choose):
+// on the first tab, only where the config loads a Hy4 LoRA adapter (choices.lora) - no switch otherwise
+function withLora(tabs, m, d) {
+  const c = (m.choices && m.choices.lora) || {available: false, why: "this model has no LoRA adapter"};
+  if (!c.available && !d.lora && !(m.choices && m.choices.lora)) return tabs;
+  const row = html`<${Row} label="LoRA adapter" flag="--lora-default" changed=${!same(d.lora, m.settings.lora)}
+    hint=${c.available ? "The default for chats and apps that do not choose: applies this model's LoRA adapter. Saving needs a restart of the engine."
+      : `Not available: ${c.why}.`}>
+    <${Switch} label="LoRA adapter" on=${!!d.lora} disabled=${!c.available && !d.lora}
+      onChange=${(v) => setDraft({lora: v})}/><//>`;
+  return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
+}
+
 function fieldsOf(m, d) {
   const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k])), glm = m.family === "glm";
   const per = Math.max(1, Number(d.parallel) || 1);   // (several answers at once: a cache each)
@@ -877,7 +890,7 @@ function Editor({m}) {
   if (!d) return null;
   const rows = d.envRows || Object.entries(d.env || {});
   const setEnv = (r) => setDraft({envRows: r});
-  const tabs = [...withAblate(fieldsOf(m, d), m, d), {label: "Advanced", adv: true}];
+  const tabs = [...withLora(withAblate(fieldsOf(m, d), m, d), m, d), {label: "Advanced", adv: true}];
   const tab = Math.min(MS.tab, tabs.length - 1);
   const sent = toSend(d);
   const keys = Object.keys(s);

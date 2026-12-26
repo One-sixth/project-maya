@@ -2190,5 +2190,81 @@ class Ablate(unittest.TestCase):
                 M.apply(cfg, {"reserve_gb": bad})
 
 
+class Lora(unittest.TestCase):
+    """LoRA GGUF default on the Models page: only where the config loads an adapter, --lora* args kept verbatim."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.adapter = self.d / "abliteration-lora.gguf"
+        self.adapter.write_bytes(b"GGUF")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def with_adapter(self, default="0", scale="1.5", tp=None) -> dict:
+        cfg = M.read(hy4_cfg(self.d))
+        cfg["args"] += ["--lora", str(self.adapter), "--lora-scale", scale, "--lora-default", default]
+        if tp is not None:
+            cfg["args"] += ["--tp", tp]
+        return cfg
+
+    def test_plain_hy4_unchanged(self):
+        cfg = M.read(hy4_cfg(self.d))
+        self.assertNotIn("lora", M.choices(cfg))
+        self.assertNotIn("lora", M.settings_of(cfg))
+        self.assertEqual(M.apply(cfg, {}), cfg)
+
+    def test_roundtrip_and_toggle(self):
+        cfg = self.with_adapter()
+        self.assertTrue(M.choices(cfg)["lora"]["available"])
+        self.assertFalse(M.settings_of(cfg)["lora"])
+        self.assertEqual(M.apply(cfg, M.settings_of(cfg)), cfg)
+        on = M.apply(cfg, {"lora": True})
+        self.assertEqual(M.flag(on["args"], "--lora-default"), "1")
+        self.assertEqual(M.flag(on["args"], "--lora"), str(self.adapter))
+        self.assertEqual(M.flag(on["args"], "--lora-scale"), "1.5")
+        self.assertTrue(on["sampling"].get("lora"))
+        self.assertTrue(M.settings_of(on)["lora"])
+        off = M.apply(on, {"lora": False})
+        self.assertEqual(M.flag(off["args"], "--lora-default"), "0")
+        self.assertNotIn("lora", off["sampling"])
+        self.assertEqual(M.flag(off["args"], "--lora-scale"), "1.5")
+
+    def test_missing_file_and_tp_refused(self):
+        self.adapter.unlink()
+        cfg = self.with_adapter()
+        self.assertFalse(M.choices(cfg)["lora"]["available"])
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"lora": True})
+        self.adapter.write_bytes(b"GGUF")
+        tp = self.with_adapter(tp="2")
+        self.assertFalse(M.choices(tp)["lora"]["available"])
+        with self.assertRaises(ValueError):
+            M.apply(tp, {"lora": True})
+        with self.assertRaises(ValueError):
+            M.apply(self.with_adapter(), {"lora": "yes"})
+
+    def test_other_family_rejected(self):
+        cfg = M.read(glm_cfg(self.d))
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"lora": True})
+
+    def test_server_shared_and_sampling_defaults(self):
+        import serve.server as SV
+        self.assertTrue(SV.clean_shared_defaults({"lora": True})["lora"])
+        with self.assertRaises(ValueError):
+            SV.clean_shared_defaults({"lora": "yes"})
+        self.assertEqual(SV.StrataEngine.projection_key({"experimental_speed_projection": False, "lora": True}),
+                         " cvec=0 lora=1")
+        self.assertEqual(SV.StrataEngine.projection_key({"ablate": False, "lora": False}), " lora=0")
+        cfg = self.with_adapter(default="1")
+        cfg["sampling"]["lora"] = True
+        self.assertTrue(SV.sampling_defaults_from_config(cfg)["lora"])
+        cfg["sampling"]["lora"] = "yes"
+        with self.assertRaises(SystemExit):
+            SV.sampling_defaults_from_config(cfg)
+
+
 if __name__ == "__main__":
     unittest.main()

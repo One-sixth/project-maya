@@ -14086,7 +14086,8 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     old_args = old.get("args") or []
     keep_kv = ("--kv",) if "--kv" in old_args[:-1] and old_args[old_args.index("--kv") + 1] in ("nvfp4", "rq4") else ()
     kept = keep_args(old_args, args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
-                                      "--draft-floor", "--parallel") + keep_kv +
+                                      "--draft-floor", "--parallel", "--lora", "--lora-gguf", "--lora-scale",
+                                      "--lora-default") + keep_kv +
                      (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()))
     if getattr(a, "parallel", None):                # (given now: written, and a later setup keeps it)
         set_arg(args, "--parallel", a.parallel)

@@ -44,6 +44,7 @@
 #include "hy4_slot_dfly2.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_spill.hpp"
+#include "hy4_lora.hpp"
 #include "../ds4/ds4_iq.cuh"
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
@@ -576,6 +577,7 @@ struct Gpu {
     bool s2_forked = false, s5_forked = false;
     std::map<uint64_t, cudaGraphExec_t> tp_graphs;
     float* abl_r = nullptr;   // (--ablate) unit direction [n_embd] on this GPU (null when no direction is loaded)
+    float* lora = nullptr;    // (--lora) packed LoRA adapter a/b table on this GPU (null unless --lora)
     // (a tensor-parallel member's prefetches - Impl::pf_queue: their stream, the event each waits for, their sink)
     cudaStream_t s5 = nullptr;
     cudaEvent_t evp = nullptr;
@@ -790,13 +792,14 @@ struct Model::Impl {
     bool hs_cap_ix_all = false;
     struct HsGraphKey {
         int T = 0, want = 0, p_bkt = 0;
-        bool abl = false, ix_all = false, greedy_top = false, is_batch = false;
+        bool abl = false, lora_on = false, ix_all = false, greedy_top = false, is_batch = false;
         uint64_t bkey = 0;
         bool operator<(const HsGraphKey& o) const {
             if (T != o.T) return T < o.T;
             if (want != o.want) return want < o.want;
             if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
             if (abl != o.abl) return abl < o.abl;
+            if (lora_on != o.lora_on) return lora_on < o.lora_on;
             if (ix_all != o.ix_all) return ix_all < o.ix_all;
             if (greedy_top != o.greedy_top) return greedy_top < o.greedy_top;
             if (is_batch != o.is_batch) return is_batch < o.is_batch;
@@ -1540,12 +1543,44 @@ struct Model::Impl {
         const int sq = batch_n > 0 ? batch_slots[0].seq : cur_;
         return (sq >= 0 && sq < (int) abl_on.size()) ? (abl_on[(size_t) sq] != 0) : (abl_on[0] != 0);
     }
-    // Applies post-norm + optional refusal ablation (or MAYA_ABLATE_CAPTURE read-out) + hc_post.
+    // Independent Hy4 LoRA GGUF adapter (--lora FILE): false by default, zero overhead when not loaded.
+    hy4::LoraFile lora;
+    std::vector<uint8_t> lora_on_;
+    std::vector<std::string> lora_tag_;
+    std::vector<hy4::LoraSlot> lora_slots_;
+    std::vector<float> lora_host_;
+    int lora_idx_[128][3];               // (layer, writer) -> slot index, -1: no adapter
+    bool lora_suppress = false;          // true during warmup / calibration (mirrors abl_suppress)
+    size_t lora_table_bytes() const { return lora_host_.size() * sizeof(float); }
+    bool lora_loaded() const { return lora.loaded; }
+    bool lora_on_cur() const {
+        if (lora_suppress || !lora.loaded || lora_on_.empty()) return false;
+        const int sq = batch_n > 0 ? batch_slots[0].seq : cur_;
+        return (sq >= 0 && sq < (int) lora_on_.size()) ? (lora_on_[(size_t) sq] != 0) : (lora_on_[0] != 0);
+    }
+    // Rank-1 LoRA add on one of the three writer outputs (x: writer input, y: writer output, called before
+    // hc_post_norm so hc_post_norm sees the adapted output).  No-op when off / absent / scale == 0.
+    void lora_add(int il, hy4::LoraWriter w, const float* x, float* y, int T, Gpu& gp) {
+        if (!lora.loaded || lora_suppress || il < 0 || il >= 128 || T <= 0 || !x || !y || !gp.lora) return;
+        if (!lora_on_cur()) return;
+        const int wi = (int) w;
+        if (wi < 0 || wi >= 3) return;
+        const int idx = lora_idx_[il][wi];
+        if (idx < 0 || idx >= (int) lora_slots_.size()) return;
+        const hy4::LoraSlot& s = lora_slots_[(size_t) idx];
+        k::lora_add(y, x, gp.lora + s.off_a, gp.lora + s.off_b, T, (int) s.K, (int) s.E, lora.scale, gp.s);
+    }
+    // Applies optional LoRA writer add, then post-norm + optional refusal ablation (or MAYA_ABLATE_CAPTURE
+    // read-out) + hc_post.  lora_x/lora_layer are the writer's input and layer for the LoRA funnel.
     // When !ablating(), executes the exact original fused hc_post_norm_part / hc_post_norm path (zero overhead, bit-exact).
     void hc_post_write(Gpu& gp, float* x, float* y, int T, const float* post, const float* post_w, int tpm,
-                       const float* next_fn = nullptr, float* dump_out = nullptr, bool allow_part = false) {
+                       const float* next_fn = nullptr, float* dump_out = nullptr, bool allow_part = false,
+                       const float* lora_x = nullptr, int lora_layer = -1,
+                       hy4::LoraWriter lora_w = hy4::LoraWriter::AttnOutput) {
         const int E = g.n_embd;
         cudaStream_t s = gp.s;
+        if (lora_x != nullptr && lora_layer >= 0)
+            lora_add(lora_layer, lora_w, lora_x, y, T, gp);
         if (!ablating()) {
             if (allow_part && next_fn != nullptr && !dump && !inject && T <= W) {
                 gp.hc_part_ready = k::hc_post_norm_part(x, T, g.hc, E, y, post, post_w, g.eps, next_fn, hc_el(), s);
@@ -1565,6 +1600,74 @@ struct Model::Impl {
             cudaMemcpyAsync(dump_out, y, sizeof(float) * (size_t) T * (size_t) E, cudaMemcpyDeviceToDevice, s);
         k::hc_post(x, T, g.hc, E, y, post, s);
         gp.hc_part_ready = false;
+    }
+
+    // Called with the target slot bound (seq_bind(slot) already done), before any cache query for a request whose
+    // effective ablate / LoRA state may differ from the slot's previous request.  Clears that slot's memory-only
+    // cache state when the combined tag changes; disk/slot lookups are isolated by the slot identity's tag suffix.
+    bool ctrl_begin_request(int slot, bool ablated, bool lora_on) {
+        if ((!ablate_loaded() && !lora.loaded)) return false;
+        if (slot < 0) slot = cur_;                   // -1: the currently bound conversation (--parallel N)
+        if (slot < 0 || slot >= std::max(1, n_seq_) || cur_ != slot) return false;
+        if (abl_on.size() < (size_t) n_seq_) abl_on.assign((size_t) n_seq_, 0);
+        if (lora_on_.size() < (size_t) n_seq_) lora_on_.assign((size_t) n_seq_, 0);
+        if (lora_tag_.size() < (size_t) n_seq_) lora_tag_.assign((size_t) n_seq_, std::string());
+        const bool eff_a = ablated && ablate_loaded();
+        const bool eff_l = lora_on && lora.loaded;
+        const std::string ntag_l = eff_l ? lora.tag : std::string();
+        const bool changed = abl_on[(size_t) slot] != (eff_a ? 1 : 0) ||
+                             lora_on_[(size_t) slot] != (eff_l ? 1 : 0) || lora_tag_[(size_t) slot] != ntag_l;
+        if (changed) {
+            for (SnapPoint& p : snaps) p = SnapPoint{};
+            if (cur_ == slot) {
+                end = 0; ring_lo = 0; mtp_done = 0; mtp_apos = -1; mtp_atok = -1; tokens.clear();
+                df.snap_p0 = -1; df.snap_T = 0;
+                hot.rec = false; hot.pend.clear(); hot.pend_on.clear(); hot.pend_pos = 0; hot.pend_T = 0;
+            }
+            if ((size_t) slot < sessions_.size()) {
+                SessionState& S = sessions_[(size_t) slot];
+                S.end = 0; S.ring_lo = 0; S.mtp_done = 0; S.mtp_apos = -1; S.mtp_atok = -1; S.tokens.clear();
+                for (SnapPoint& p : S.snaps) p = SnapPoint{};
+                S.snap_p0 = -1; S.snap_T = 0;
+                S.hot_rec = false; S.hot_pend.clear(); S.hot_pend_on.clear(); S.hot_pend_pos = 0; S.hot_pend_T = 0;
+                for (SessionCache& c : S.caches) c.hi = 0;
+            }
+            int dev0 = 0;
+            bool dev_saved = false;
+            auto clear_layer_state = [&](Layer& l) {
+                l.hi = 0;
+                if (!l.hidx && !l.tag) return;
+                if (l.gpu < 0 || (size_t) l.gpu >= G.size()) {
+                    if (l.hidx) { std::fill(l.fpos.begin(), l.fpos.end(), -1); l.fcur = 0; }
+                    return;
+                }
+                Gpu& gp = G[(size_t) l.gpu];
+                if (!dev_saved) {
+                    if (cudaGetDevice(&dev0) == cudaSuccess) dev_saved = true;
+                }
+                cudaSetDevice(gp.dev);
+                if (l.tag && l.res > 0)
+                    cudaMemsetAsync(l.tag, 0xff, sizeof(int) * (size_t) l.res, gp.s);
+                if (l.hidx) {
+                    cudaMemsetAsync(l.hidx, 0xff, sizeof(int) * (size_t) o.max_ctx, gp.s);
+                    if (l.htag && l.hres > 0)
+                        cudaMemsetAsync(l.htag, 0xff, sizeof(int) * (size_t) l.hres, gp.s);
+                    std::fill(l.fpos.begin(), l.fpos.end(), -1);
+                    l.fcur = 0;
+                }
+            };
+            for (Layer& l : L) clear_layer_state(l);
+            for (auto& ml : TL) for (Layer& l : ml) clear_layer_state(l);
+            for (auto& hl : hel) for (auto& ml : hl.L) for (Layer& l : ml) clear_layer_state(l);
+            clear_layer_state(M);
+            for (Layer& l : df.L) clear_layer_state(l);
+            if (dev_saved) cudaSetDevice(dev0);
+            if (!sp_done.empty()) std::fill(sp_done.begin(), sp_done.end(), 0);
+        }
+        abl_on[(size_t) slot] = eff_a ? 1 : 0;
+        lora_on_[(size_t) slot] = eff_l ? 1 : 0;
+        lora_tag_[(size_t) slot] = ntag_l;
+        return changed;
     }
 
     // ---- PR2 multi-conversation (opt-in, --parallel N; N=1 keeps the original engine byte-for-byte) ----
@@ -3498,7 +3601,7 @@ struct Model::Impl {
             }
         }
         for (size_t i = 0; i < devs.size(); ++i) free_b[i] = free0[i] - o.reserve_of(i) * 1e9 - (double) scratch_bytes() -
-                                                       (double) late.gpus[i].g.late;
+                                                       (double) late.gpus[i].g.late - (double) lora_table_bytes();
         for (size_t i = 0; i < devs.size(); ++i) late.set_room(i, (size_t) std::max(0.0, free_b[i]));
         // the main GPU: the head's, the drafts', the window's coordination - the fastest memory (then the most VRAM)
         if (o.main_gpu >= (int) devs.size()) {
@@ -6429,6 +6532,10 @@ struct Model::Impl {
             if (!gp.alloc(gp.abl_r, abl_dir.size(), err)) return false;
             CK(cudaMemcpy(gp.abl_r, abl_dir.data(), abl_dir.size() * sizeof(float), cudaMemcpyHostToDevice));
         }
+        if (!only_bytes && lora.loaded && !lora_host_.empty() && !gp.lora) {
+            if (!gp.alloc(gp.lora, lora_host_.size(), err)) return false;
+            CK(cudaMemcpy(gp.lora, lora_host_.data(), lora_host_.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
         carve(gp, (size_t) Tc, stage_b, true, false);
         gp.full_b = at;
         gp.stage_b = stage_b;
@@ -6500,6 +6607,9 @@ struct Model::Impl {
         // (PR2) set the conversation count BEFORE plan(): every cache/ring byte formula scales by
         // cache_copies() = n_seq_ (N=1 -> 1), so expert placement must reserve all N cache sets here.
         n_seq_ = std::max(1, o.parallel);
+        lora_on_.assign((size_t) n_seq_, 0);
+        lora_tag_.assign((size_t) n_seq_, std::string());
+        std::fill(&lora_idx_[0][0], &lora_idx_[0][0] + 128 * 3, -1);
         if (n_seq_ > 1) {   // (PR2) --parallel N: features that are single-conversation today are refused, not half-shared
             if (o.snap_every > 0) {
                 err = "--parallel N: --snap-every (restore points) is not supported with multiple conversations";
@@ -6546,6 +6656,22 @@ struct Model::Impl {
             abl_scale = sc;
             abl_on.assign((size_t) n_seq_, o.ablate_default ? 1 : 0);
             info.push_back("INFO " + what);
+        }
+        if (!o.lora_file.empty()) {
+            if (o.tp > 1) { err = "--lora is not supported with --tp>1 (the writer a/b dims are full-width)"; return false; }
+            std::string lerr;
+            if (!lora.load(o.lora_file, o.lora_scale, lerr, (uint64_t) g.n_embd, true)) {
+                err = lerr; return false;
+            }
+            if (!lora.notes.empty()) info.push_back("NOTE lora: " + lora.notes);
+            info.push_back("NOTE lora: " + o.lora_file + " loaded (" + lora.digest + ", pairs " +
+                           std::to_string(lora.entries.size()) + ", scale " + std::to_string(lora.scale) + ")");
+            lora_slots_ = hy4::lora_layout(lora, lora_host_);
+            for (size_t i = 0; i < lora_slots_.size(); ++i) {
+                const auto& s = lora_slots_[i];
+                if (s.layer >= 0 && s.layer < 128 && (int) s.writer >= 0 && (int) s.writer < 3)
+                    lora_idx_[s.layer][(int) s.writer] = (int) i;
+            }
         }
         if (o.max_ctx <= 0 || o.max_ctx > g.context) o.max_ctx = g.context;
         o.max_ctx = (o.max_ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool;
@@ -6918,6 +7044,12 @@ struct Model::Impl {
             if (!room_line.empty()) info.push_back(room_line);
             if (!ok1) {
                 if (!e1.empty()) err = e1;   // (else a CUDA call's, in err already)
+                return false;
+            }
+            // plan() may pick auto TP > 1 even when --tp was not given: LoRA writer a/b tables are full-width.
+            if (lora.loaded && o.tp > 1) {
+                err = "--lora is not supported with tensor parallel (effective --tp " + std::to_string(o.tp) +
+                      "; writer a/b dims are full-width)";
                 return false;
             }
             if (!df_why.empty() && o.dfly2) {
@@ -9495,7 +9627,8 @@ struct Model::Impl {
             mark(tpm, gp, l.il, 2);
         }
         if (!skip_hc_post) {
-            hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
+            hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true,
+                          gp.ob, l.il, hy4::LoraWriter::AttnOutput);
         }
         if (dump || inject) {   // (the normed output where the read-outs look for it)
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
@@ -14090,7 +14223,8 @@ struct Model::Impl {
         if (inject) ref_cmp("ffn_norm", l.il, gp, gp.xf, (size_t) T * E, T);
         if (!ffn_core(l, gp, T, err, v, xf_pre, skip_hc_post && tpm < 0 && !l.dense)) return false;   // (tensor parallel: its sum is ffn_core's)
         if (!skip_hc_post) {
-            hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
+            hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true,
+                          gp.latout, l.il, hy4::LoraWriter::FfnRoutedUp);
         }
         if (dump || inject) {
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
@@ -14167,6 +14301,7 @@ struct Model::Impl {
                 const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf0, sf0, T, sf0, gp.hd, sf0, gp.s4,
                                               q8o(sh_d.k == sf0, gp.xq4, gp.xd4));
                 ok = ok && mm(gi, sh_d, gp.hd, sf0, T, gp.cur, E, 1.0f, hd_pre);
+                if (ok && !sh_dec) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gi);
                 CK(cudaEventRecord(gp.evf2, gp.s4));  // (gp.cur ready before all_reduce / add)
             } else if (pforked) {
                 Gpu gi = gp;
@@ -14181,6 +14316,7 @@ struct Model::Impl {
                 const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf0, sf0, T, sf0, gp.hd, sf0, gp.s4,
                                               q8o(f8 && sh_d.k == sf0, gp.xq4, gp.xd4));
                 ok = ok && mm(gi, sh_d, gp.hd, sf0, T, gp.cur, E, 1.0f, hd_pre);
+                if (ok && !sh_dec) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gi);
                 CK(cudaEventRecord(gp.evf2, gp.s4));  // (gp.cur is ready for all_reduce / add)
             }
             const bool router_fp8_reuse =
@@ -14389,6 +14525,7 @@ struct Model::Impl {
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
                                                   q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
+                    if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     sh_early = true;
                 } else {
                     const size_t n_lat = (size_t) T * lat, n_id = (size_t) T * nu;
@@ -14437,6 +14574,7 @@ struct Model::Impl {
                         gp.x16_T = T;
                         gp.x16_k = sf;
                         ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
+                        if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                         gp.x16_multi = false;
                         gp.x16_made = nullptr;
                         gp.x16_mode = 0;
@@ -14446,6 +14584,7 @@ struct Model::Impl {
                                             gp.xf, E, T, false);
                         k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s);
                         ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
+                        if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     }
                     sh_early = true;
                 }
@@ -14475,6 +14614,7 @@ struct Model::Impl {
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
                                                   q8o(f8 && sh_d.k == sf, gp.xq, gp.xd));
                     ok = ok && mm(gp, sh_d, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
+                    if (ok && !sh_dec) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     sh_early = true;
                 }
                 if (T <= W) {
@@ -14787,7 +14927,7 @@ struct Model::Impl {
                         }
                         const bool sh_bf16_out =
 #if !defined(MAYA_USE_HIP)
-                            gp.defer && tp_x_bf16_plan(tp) && !head_member() && !ablating() && T >= 64 &&
+                            gp.defer && tp_x_bf16_plan(tp) && !head_member() && !ablating() && !lora_on_cur() && T >= 64 &&
                             ((T & 3) == 0
 #if defined(MAYA_HY4_HAS_SM120A)
                              || (can_nvfp4_mat(gp, l.sh_down, T) && can_nvfp4_mat(gp, l.rup, T))
@@ -14803,6 +14943,7 @@ struct Model::Impl {
                         gp.cur_is_bf16 = sh_bf16_out;
                         ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre, sh_bf16_out);
                         if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
+                        if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                         return ok;
                     }
                     if (!forked && !pforked && !sh_early) {
@@ -14841,7 +14982,7 @@ struct Model::Impl {
                         }
                         const bool sh_bf16_out =
 #if !defined(MAYA_USE_HIP)
-                            gp.defer && tp_x_bf16_plan(tp) && !head_member() && !ablating() && T >= 64 &&
+                            gp.defer && tp_x_bf16_plan(tp) && !head_member() && !ablating() && !lora_on_cur() && T >= 64 &&
                             ((T & 3) == 0
 #if defined(MAYA_HY4_HAS_SM120A)
                              || (can_nvfp4_mat(gp, l.sh_down, T) && can_nvfp4_mat(gp, l.rup, T))
@@ -14856,6 +14997,7 @@ struct Model::Impl {
 #endif
                         gp.cur_is_bf16 = sh_bf16_out;
                         ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre, sh_bf16_out);
+                        if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     }
                     if (forked || pforked) CK(cudaStreamWaitEvent(s, gp.evf2, 0));
                     mark(l.tpm, gp, l.il, 4);
@@ -14863,12 +15005,14 @@ struct Model::Impl {
                     mark(l.tpm, gp, l.il, 5);
                     if (!gp.defer) {
                         ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, false);
+                        if (ok) lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                         k::add(gp.y, gp.cur, (size_t) T * E, s);
                     }
                     if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                     return ok;
                 }
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
+                if (ok) lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                 const bool add_sh = !tp_sh_rep || sh_dec || l.tpm == 0;
                 if (add_sh && !forked && !pforked && !sh_early) {   // (shared expert already done on s4 or before routed)
                     if (sh_deferred_pf)
@@ -14877,6 +15021,7 @@ struct Model::Impl {
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
                                                   q8o(f8 && sh_d.k == sf, gp.xq, gp.xd));
                     ok = ok && mm(gp, sh_d, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
+                    if (ok && !sh_dec) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                 }
                 if (forked || pforked) CK(cudaStreamWaitEvent(s, gp.evf2, 0));
                 // (the token path, q8f: the shared expert's part goes out added to the routed one's - the sum that
@@ -14893,15 +15038,18 @@ struct Model::Impl {
                 float* sh = gp.latout + (size_t) T * lat;
                 k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s);
                 ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, sh, E);
+                if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, sh, T, gp);
                 mark(l.tpm, gp, l.il, 4);
                 if (ok) all_reduce(l.tpm, gp, gp.latout, (size_t) T * (lat + E), v, false);
                 mark(l.tpm, gp, l.il, 5);
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
+                if (ok) lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                 k::add(gp.y, sh, (size_t) T * E, s);
                 if (!ok && err.empty()) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                 return ok;
             }
             ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
+            if (ok) lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
             dbg("ffn_moe_up", l.il, gp, gp.y, T, E);
             // the shared expert
             if (!sh_early) {
@@ -14918,6 +15066,7 @@ struct Model::Impl {
                     gp.x16_T = T;
                     gp.x16_k = sf;
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
+                    if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     gp.x16_multi = false;
                     gp.x16_made = nullptr;
                     gp.x16_mode = 0;
@@ -14925,6 +15074,7 @@ struct Model::Impl {
                     const bool hd_pre = k::swiglu_fast_q8(gp.gu, gp.gu + (size_t) T * sf, T, sf, gp.hd, s,
                                                           q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
+                    if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                 }
             }
             dbg("ffn_shexp", l.il, gp, gp.cur, T, E);
@@ -17280,6 +17430,7 @@ struct Model::Impl {
                 err = "layer " + std::to_string(l.il) + ": shared down GEMM failed";
                 return false;
             }
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, cur_h, Th, gp);
         } else {
             if (!mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf}, {&l.sh_up, gp.gu + (size_t) Th * sf, (size_t) sf}},
                           gp.xf, E, Th, false)) {
@@ -17291,6 +17442,7 @@ struct Model::Impl {
                 err = "layer " + std::to_string(l.il) + ": shared down GEMM failed";
                 return false;
             }
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, cur_h, Th, gp);
         }
         if (l.n_res > 0) {
             gp.lat16_cur = nullptr;
@@ -17332,7 +17484,8 @@ struct Model::Impl {
             return false;
         }
         k::add(gp.y, cur_h, (size_t) Th * E, s);
-        hc_post_write(gp, x_h, gp.y, Th, fpost, l.post_ffn, -1);
+        hc_post_write(gp, x_h, gp.y, Th, fpost, l.post_ffn, -1, nullptr, nullptr, false,
+                      latout_h, l.il, hy4::LoraWriter::FfnRoutedUp);
         sst().experts += (int64_t) Th * g.n_used;
         return true;
     }
@@ -17488,7 +17641,7 @@ struct Model::Impl {
                 const int n_pool = ix_all ? 0 : (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt, ablating(), ix_all, greedy_top, batch_n > 0, bkey};
+                const HsGraphKey key{T, want, p_bkt, ablating(), lora_on_cur(), ix_all, greedy_top, batch_n > 0, bkey};
                 Gpu& lgp = G[(size_t) g_lead_idx];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -17816,8 +17969,8 @@ struct Model::Impl {
             if (l.eg >= 0 && !engram(l, gp, T, err)) { hs_stop(false); return false; }
             if (l.eg >= 0) { lap("engram"); hc_pre_done = false; }
             if (inject && l.eg >= 0) ref_cmp("engram_out", l.il, gp, gp.x, nx, T);
-            const bool fuse_hc_pf = sg_hc_fuse_env && T >= 32 && !ablating() && !dump && !inject && g.hc == 4 &&
-                                    (E & 3) == 0 && E <= 4096;
+            const bool fuse_hc_pf = sg_hc_fuse_env && T >= 32 && !ablating() && !lora_on_cur() && !dump && !inject &&
+                                    g.hc == 4 && (E & 3) == 0 && E <= 4096;
             const bool emit_f16 =
 #if defined(MAYA_USE_HIP)
                 fuse_hc_pf && !gp.blas && k::rdna_wmma_gpu() && gp.xh16 != nullptr;
@@ -17853,7 +18006,8 @@ struct Model::Impl {
                     gp.x16_T = T;
                     gp.x16_k = E;
                 } else if (!ffn_pre_done) {
-                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, -1, l.hcf_fn, nullptr, true);
+                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, -1, l.hcf_fn, nullptr, true,
+                                  gp.ob, l.il, hy4::LoraWriter::AttnOutput);
                 }
             }
             if (do_hs_prof) cudaEventRecord(hs_ev[l.il][1], gp.s);
@@ -17895,7 +18049,8 @@ struct Model::Impl {
                     gp.x16_k = E;
                 } else if (!hc_pre_done) {
                     if (y_add) k::add(gp.y, y_add, (size_t) T * E, gp.s);
-                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, -1, next_fn, nullptr, true);
+                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, -1, next_fn, nullptr, true,
+                                  gp.latout, l.il, hy4::LoraWriter::FfnRoutedUp);
                 }
             }
             if (do_hs_prof) cudaEventRecord(hs_ev[l.il][5], gp.s);
@@ -19134,8 +19289,8 @@ struct Model::Impl {
     }
     bool prompt_x_bf16_ok(int T) const {
         static const bool on = !(std::getenv("HY4_HC_X_BF16") && std::atoi(std::getenv("HY4_HC_X_BF16")) == 0);
-        return on && staggered(T) && !ablating() && !head_member() && !M.mtp && !dump && !inject && g.hc == 4 &&
-               (g.n_embd & 3) == 0 && g.n_embd <= 4096;
+        return on && staggered(T) && !ablating() && !lora_on_cur() && !head_member() && !M.mtp && !dump && !inject &&
+               g.hc == 4 && (g.n_embd & 3) == 0 && g.n_embd <= 4096;
     }
     // a half's attention: the inputs (Engram), the pre-mix, the attention, its partial out
     bool attn_out(Layer& l, Gpu& gv, int T, int64_t p0, int r0, int m, unsigned v, std::string& err,
@@ -19246,7 +19401,7 @@ struct Model::Impl {
                                      : nullptr);
         bool fused = false;
         bool ffn_used_nvfp4 = false;
-        if (!ablating()) {
+        if (!ablating() && !lora_on_cur()) {
 #if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
             const bool ffn_dense_nvfp4 =
                 cur16_only_env && x_bf16 && l.hcf_fn16 && l.dense && !dump && !inject &&
@@ -19322,7 +19477,8 @@ struct Model::Impl {
             }
         }
         if (!fused) {
-            hc_post_write(gv, gv.x, gv.y, T, gv.post, l.post_attn, m);
+            hc_post_write(gv, gv.x, gv.y, T, gv.post, l.post_attn, m, nullptr, nullptr, false,
+                          gv.ob, l.il, hy4::LoraWriter::AttnOutput);
             k::hc_pre(gv.x, T, g.hc, g.n_embd, l.hcf_fn, l.hcf_scale, l.hcf_base, g.eps, g.hc_eps, g.hc_mag, gv.xf,
                       gv.post, gv.s, l.ffn_norm, g.eps, hc_el());
         }
@@ -19340,9 +19496,10 @@ struct Model::Impl {
                 err = "layer " + std::to_string(l.il) + ": ffn_in ffn_routed_up failed";
                 return false;
             }
+            lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gv.latout, gv.y, T, gv);
             y_add = gv.cur;
         }
-        if (!ablating() && nl != nullptr && nl->eg < 0) {
+        if (!ablating() && !lora_on_cur() && nl != nullptr && nl->eg < 0) {
             float* am_xa =
 #if !defined(MAYA_USE_HIP)
                 (T >= 64 && gv.cc >= 89 && gv.fp8_amax) ? gv.fp8_amax : nullptr;
@@ -19414,12 +19571,13 @@ struct Model::Impl {
             }
             if (fused) return attn_out(*nl, gv, T, p0, r0, m, v_out, err, true, x_bf16);
         }
-        if (x_bf16) {
+        if (x_bf16 && !lora_on_cur()) {
             k::hc_post_norm_prompt_bf16((uint16_t*) gv.x, T, g.hc, g.n_embd, gv.y, gv.post, l.post_ffn, g.eps, gv.s,
                                         y_add, y_bf16);
         } else {
             if (y_add) k::add(gv.y, y_add, (size_t) T * g.n_embd, gv.s);
-            hc_post_write(gv, gv.x, gv.y, T, gv.post, l.post_ffn, m);
+            hc_post_write(gv, gv.x, gv.y, T, gv.post, l.post_ffn, m, nullptr, nullptr, false,
+                          gv.latout, l.il, hy4::LoraWriter::FfnRoutedUp);
         }
         return nl == nullptr || attn_out(*nl, gv, T, p0, r0, m, v_out, err, false, x_bf16);
     }
@@ -19530,6 +19688,7 @@ struct Model::Impl {
                     }
                 }
                 const uint64_t gkey = (uint64_t) T | (ix_all ? 0x100ull : 0ull) | (ablating() ? 0x200ull : 0ull) |
+                                      (lora_on_cur() ? 0x800ull : 0ull) |
                                       (batch_n > 0 ? (0x400ull | (bkey << 16)) : ((uint64_t) cur_ << 16));
                 auto it = gp.tp_graphs.find(gkey);
                 if (it == gp.tp_graphs.end()) {
@@ -19901,6 +20060,7 @@ struct Model::Impl {
                             err = "the helper's ffn_routed_up did not take its shapes";
                             return false;
                         }
+                        lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gv.latout, gv.y, Th, gv);
                         ring_send_helper(gv.y, (size_t) Th * g.n_embd, q, v, gp.s);
                     }
                 } else {
@@ -19908,6 +20068,7 @@ struct Model::Impl {
                         err = "the helper's ffn_routed_up did not take its shapes";
                         return false;
                     }
+                    lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gv.latout, gv.y, Th, gv);
                     publish_blocks(N + h, gv, gv.y, Th, v);
                 }
             }
@@ -19983,6 +20144,7 @@ struct Model::Impl {
                                 err = "the helper's ffn_routed_up did not take its shapes";
                                 return false;
                             }
+                            lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                             ring_send_helper(gp.y, (size_t) T * g.n_embd, 0, v, gp.s);
                         }
                     } else {
@@ -19990,6 +20152,7 @@ struct Model::Impl {
                             err = "the helper's ffn_routed_up did not take its shapes";
                             return false;
                         }
+                        lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                         if (T > W && blocked && gp.s2) publish_blocks(N + h, gp, gp.y, T, v);
                         else if (T <= W && use_w_bf16())
                             k::publish_bf16(gp.y, (uint16_t*) (tp_part + (size_t) (N + h) * tp_stride()), (size_t) T * g.n_embd,
@@ -20403,6 +20566,13 @@ struct Model::Impl {
 
 Model::Model() : m(new Impl) {}
 Model::~Model() {
+    if (m) {
+        int dev0 = 0;
+        const bool has_dev = cudaGetDevice(&dev0) == cudaSuccess;
+        for (Gpu& gp : m->G)
+            if (gp.lora) { cudaSetDevice(gp.dev); cudaFree(gp.lora); gp.lora = nullptr; }
+        if (has_dev) cudaSetDevice(dev0);
+    }
     if (m && m->hot.on && m->hot.rounds > 0)
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %lld swaps in %lld rounds, %.2f s; the generated tokens' routes of the "
                      "CPU-lane layers %.1f%% in VRAM\n", (long long) m->hot.swaps, (long long) m->hot.rounds,
@@ -20428,9 +20598,10 @@ bool Model::load(const Options& o, std::string& err) {
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
     struct AblSuppress {
         bool& f;
-        explicit AblSuppress(bool& flag) : f(flag) { f = true; }
-        ~AblSuppress() { f = false; }
-    } abl_guard(m->abl_suppress);
+        bool& l;
+        AblSuppress(bool& flag, bool& lflag) : f(flag), l(lflag) { f = true; l = true; }
+        ~AblSuppress() { f = false; l = false; }
+    } abl_guard(m->abl_suppress, m->lora_suppress);
     // (PR2) --parallel N: the extra conversations' cache sets, after the load's own allocations.  N=1 is a no-op;
     // every path out of the warm-up below (HY4_NO_WARMUP, a token window too short, the ordinary end) calls this,
     // so N>1 never serves with an empty session table.
@@ -20959,7 +21130,7 @@ bool Model::swa_snap_hit(const int* ids, size_t n_ids, int64_t N,
     return m->swa_snap_hit_impl(ids, n_ids, N, pics, kv_store_ctrl_tag(*this));
 }
 
-std::string Model::slot_identity_for(bool ablated) const {
+std::string Model::slot_identity_for(bool ablated, bool lora_on = false) const {
     const Impl& I = *m;
     std::string id = std::string("maya-hy4-session-1 engine=") + MAYA_VERSION + " layers=" + std::to_string(I.g.n_layer) +
                      " embd=" + std::to_string(I.g.n_embd) + " kv=" + std::to_string(I.g.kv_row()) +
@@ -20995,10 +21166,13 @@ std::string Model::slot_identity_for(bool ablated) const {
         std::snprintf(tag, sizeof tag, " ablate=%016llx:%08x", (unsigned long long) h, (unsigned) sb);
         id += tag;
     }
+    // Fixed order: base + ablate + cvec + lora + swatail.  cvec is reserved (M2); with lora off the
+    // identity is byte-identical to stock v1.2.43, so old disk and SLOTS caches keep matching.
+    if (lora_on && I.lora.loaded) id += I.lora.tag;
     return id;
 }
 
-std::string Model::slot_identity() const { return slot_identity_for(ablating()); }
+std::string Model::slot_identity() const { return slot_identity_for(ablating(), m->lora_on_cur()); }
 bool Model::ablate_loaded() const { return m->ablate_loaded(); }
 void Model::set_ablate(bool on) {
     Impl& I = *m;
@@ -21012,6 +21186,53 @@ void Model::set_ablate(bool on) {
     }
 }
 bool Model::ablating() const { return m->ablating(); }
+bool Model::lora_loaded() const { return m && m->lora.loaded; }
+bool Model::lora_on_cur() const { return m && m->lora_on_cur(); }
+int Model::lora_default() const { return m ? m->o.lora_default : 0; }
+std::string Model::lora_tag(bool on) const { return (m && on && m->lora.loaded) ? m->lora.tag : std::string(); }
+std::string Model::ctrl_tag(bool ablated, bool lora_on) const {
+    if (!m) return std::string();
+    // The ablate tag is reproduced by slot_identity_for(ablated, ...) - callers compare full identities.
+    std::string a;
+    if (ablated && !m->abl_on.empty()) {
+        uint64_t h = 14695981039346656037ull;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(m->abl_dir.data());
+        for (size_t i = 0; i < m->abl_dir.size() * sizeof(float); ++i) { h ^= p[i]; h *= 1099511628211ull; }
+        const float sc = m->abl_scale == 0.0f ? 0.0f : m->abl_scale;
+        uint32_t sb = 0;
+        std::memcpy(&sb, &sc, 4);
+        char tag[48];
+        std::snprintf(tag, sizeof tag, " ablate=%016llx:%08x", (unsigned long long) h, (unsigned) sb);
+        a = tag;
+    }
+    return hy4::ctrl_combined_tag(a.c_str(), nullptr, lora_tag(lora_on).c_str());
+}
+void Model::set_slot_lora(int slot, bool on) {
+    Impl& I = *m;
+    const int n = std::max(1, I.n_seq_);
+    if (slot < 0 || slot >= n) return;
+    if (I.lora_on_.size() < (size_t) n) I.lora_on_.assign((size_t) n, 0);
+    if (I.lora_tag_.size() < (size_t) n) I.lora_tag_.assign((size_t) n, std::string());
+    const bool eff = on && I.lora.loaded;
+    I.lora_on_[(size_t) slot] = eff ? 1 : 0;
+    I.lora_tag_[(size_t) slot] = eff ? I.lora.tag : std::string();
+}
+bool Model::slot_lora(int slot) const {
+    if (!m || !m->lora.loaded) return false;
+    const int n = std::max(1, m->n_seq_);
+    return slot >= 0 && slot < n && slot < (int) m->lora_on_.size() && m->lora_on_[(size_t) slot] != 0;
+}
+std::string Model::slot_lora_tag(int slot) const {
+    if (!m || !m->lora.loaded) return std::string();
+    const int n = std::max(1, m->n_seq_);
+    return slot >= 0 && slot < n && slot < (int) m->lora_tag_.size() ? m->lora_tag_[(size_t) slot] : std::string();
+}
+bool Model::ctrl_begin_request(int slot, bool ablated, bool lora_on) {
+    if (!m) return false;
+    if (slot < 0) slot = m->cur_;                    // -1: the currently bound slot (--parallel N)
+    if (m->n_seq_ > 1 && slot != m->cur_) return false;
+    return m->ctrl_begin_request(slot, ablated, lora_on);
+}
 
 uint64_t Model::slot_bytes(int64_t n, int64_t keep) const {
     const Impl& I = *m;

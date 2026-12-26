@@ -1874,6 +1874,30 @@ thinking off and on pooled, fitted on UD-Q4_K_XL; `fit`'s own pick (the layer wh
 prompts best, 17) still refused 88% of 25 held-out prompts at scale 1 and 12% at 1.5, so the layer and the scale came
 from measured refusal rates, not from the separation score.
 
+## Hy4: dynamic LoRA GGUF adapter (`--lora`)
+
+Hy4 can load a rank-1 LoRA GGUF adapter and switch it per request, independently of `--ablate` (the mainline
+refusal-direction projection, a different mechanism: `y -= scale * r * (r . y)`, whereas LoRA adds
+`y += scale * (x . a) * b` on the `attn_output`, `ffn_routed_up` and `ffn_down_shexp` writers before
+`hc_post_norm`). The adapter is `general.architecture=hy_v4_flash`, `general.type=adapter`, `adapter.type=lora`,
+with F32 pairs `blk.<layer>.<writer>.weight.lora_a [K,1]` and `.lora_b [1,E]`; `adapter.lora.alpha=0.0` is
+llama.cpp's sentinel meaning "use `adapter_scale`", not zero strength.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `--lora FILE` / `--lora-gguf FILE` | none | load the Hy4 LoRA GGUF adapter; one file, and `--tp>1` (including auto TP chosen by the plan) is refused |
+| `--lora-scale F` | 1.0 | strength multiplier; requires `--lora`; 0 disables the effect; with non-zero `adapter.lora.alpha`, effective scale is `--lora-scale * alpha` |
+| `--lora-default 0\|1` | 0 | default for requests without `lora` |
+| `lora` (request field) | model default | `true` / `false`; `true` needs a loaded adapter (else a 400); takes `true` / `false` on Chat, OpenAI, Anthropic and Responses APIs |
+
+The engine says `INFO lora=1 lora_default=0|1` when loaded, and `/health` and `/props` report
+`lora: {available, default, why}`. The Chat settings have a per-chat LoRA switch; the sidebar has a live
+`lora default` switch (`POST /api/lora-default`, no restart) whose priority is explicit request > live default >
+shared / config default > `--lora-default`; the Models page exposes the config's `--lora-default` switch
+(a save needs an engine restart to change the flag). The combined cache identity suffix is fixed as
+`base + ablate + cvec (reserved) + lora + swatail`, so ablate and LoRA may be on together and each state
+has its own KV/slots; with both off the identity is byte-identical to stock v1.2.43.
+
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
 `--tp n` splits each expert's FFN between the group's GPUs, and a GGUF's experts split only in whole blocks of their

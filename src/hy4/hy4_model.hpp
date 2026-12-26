@@ -183,6 +183,9 @@ struct Options {
     int ablate_layer = 0;         // --ablate-layer N (1-based; 0: the file's sole direction.N)
     float ablate_scale = 0.0f;    // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
     bool ablate_default = true;   // --ablate-default on|off (server passes off and switches per request via GEN ablate=0|1)
+    std::string lora_file;        // --lora FILE: Hy4-flash LoRA GGUF adapter (empty: none, default off)
+    float lora_scale = 1.0f;      // --lora-scale F (uses adapter_scale; alpha=0 is llama.cpp's sentinel)
+    int lora_default = 0;         // --lora-default 0|1: request default when `lora` is omitted (loaded adapter only)
     bool verbose = false;
 };
 
@@ -306,7 +309,7 @@ public:
     /// files and sizes (a slot of another is refused)
     std::string slot_identity() const;
     /// Slot identity for an explicit ablated flag (slots saved under ablate=0 and ablate=1 never match each other).
-    std::string slot_identity_for(bool ablated) const;
+    std::string slot_identity_for(bool ablated, bool lora_on = false) const;
     /// (MAYA_HY4_KV_STORE, opt-in default off) cross-request KV prefix tree.  Everything
     /// below is inert when the env is off: no allocation, no file, no row copy.
     /// The narrow adapter surface (expect/identity, save(blobs,parent_rid),
@@ -352,6 +355,21 @@ public:
     bool ablate_loaded() const;
     void set_ablate(bool on);
     bool ablating() const;
+    /// Independent LoRA GGUF adapter switch (orthogonal to mainline --ablate; both may be on together,
+    /// with the combined cache tag covering ablate + lora).
+    bool lora_loaded() const;
+    bool lora_on_cur() const;
+    int lora_default() const;
+    std::string lora_tag(bool on) const;
+    void set_slot_lora(int slot, bool on);
+    void set_lora_on(bool on) { set_slot_lora(0, on); }
+    bool slot_lora(int slot) const;
+    std::string slot_lora_tag(int slot) const;
+    /// Combined cache identity suffix (ablate + cvec + lora), "" when all off.
+    std::string ctrl_tag(bool ablated, bool lora_on) const;
+    /// Bind target slot first (seq_bind), then update the combined switches and clear memory-only state.
+    /// slot < 0 means the currently bound slot (--parallel N binds slot i before prefill_step).
+    bool ctrl_begin_request(int slot, bool ablated, bool lora_on);
     /// A slot's bytes for n positions keeping `keep` ring rows
     uint64_t slot_bytes(int64_t n, int64_t keep) const;
     /// The ring's rows (a slot keeps at most this many)
