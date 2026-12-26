@@ -8059,9 +8059,9 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
     __shared__ int cnt[1024], miss_e[kMaxWin * 16], vict_e[kMaxWin * 16];
     __shared__ float sc[1024];
     __shared__ unsigned char gpu_e[1024], kind[1024];   // kind: 1 a miss, 2 a victim candidate
-    __shared__ int n_miss, n_vict, n_fetch, n_stage, n_hit, n_lane, n_zc, n_adm;
+    __shared__ int n_miss, n_vict, n_fetch, n_stage, n_hit, n_lane, n_zc, n_adm, n_own;
     const int tid = threadIdx.x, n_ent = T * n_used, n_exp = fl.n_exp;
-    if (tid == 0) n_miss = n_vict = n_fetch = n_stage = n_hit = n_lane = n_zc = n_adm = 0;
+    if (tid == 0) n_miss = n_vict = n_fetch = n_stage = n_hit = n_lane = n_zc = n_adm = n_own = 0;
     for (int i = tid; i < n_ent; i += blockDim.x) ent[i] = ids[i];
     if (tid < n_exp) {
         cnt[tid] = 0;
@@ -8069,7 +8069,7 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
     }
     __syncthreads();
     if (tid < T) {   // (a token's entries in pick order: its VRAM ones, then its first k_gpu others, this GPU's)
-        int g = 0, hit = 0, lane = 0;
+        int g = 0, hit = 0, lane = 0, own_n = 0;
         for (int j = 0; j < n_used; ++j) {
             const int i = tid * n_used + j, e = ent[i];
             // host-backed helper: an expert owned by another unit is skipped entirely (own==nullptr on every mainline
@@ -8082,10 +8082,12 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
             if (mine) gpu_e[e] = 1;
             hit += res;
             lane += here && !mine;
+            own_n += here;
             if (here) atomicAdd(&cnt[e], 1);
         }
         atomicAdd(&n_hit, hit);
         atomicAdd(&n_lane, lane);
+        atomicAdd(&n_own, own_n);
     }
     __syncthreads();
     if (tid < n_exp) {
@@ -8153,7 +8155,9 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
     if (tid == 0) {
         *fs.nf = (unsigned) n_fetch;
         if (fs.stats) {
-            atomicAdd(&fs.stats[0], (unsigned long long) n_ent);
+            // (owner-filtered fetch: the denominator is this unit's owned picks, so the reported VRAM/lane shares
+            //  match n_hit / n_lane; fl.own==nullptr counts n_ent as before, byte-identical)
+            atomicAdd(&fs.stats[0], (unsigned long long) (fl.own ? n_own : n_ent));
             atomicAdd(&fs.stats[1], (unsigned long long) n_hit);
             atomicAdd(&fs.stats[2], (unsigned long long) n_fetch);
             atomicAdd(&fs.stats[3], (unsigned long long) n_zc);

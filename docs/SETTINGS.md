@@ -3312,6 +3312,10 @@ buffers plus per-layer device copies and a pair of events to order the first fet
 prefetch; the static path drains both helper streams on exit. If a chunk's host-expert count exceeds the stage capacity,
 that chunk falls back to the original path. The default static-off path is unchanged byte for byte.
 
+On the `HY4_HS_HOST` fetch path each layer's experts carry an owner unit, so `fetch_resolve` counts only that unit's
+routed picks in its fetch statistics (the `maya-hy4: GPU fetch (...): ... routed picks ...` line's VRAM/lane shares);
+paths without an owner table keep counting every pick as before. No option or answer change.
+
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
 Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)
