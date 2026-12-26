@@ -2024,6 +2024,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                                                   third_party/ggml)
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads ${_hy4_sqlite_lib})
+
+      # Built-in CUDA VMM static VRAM pool (--vram-vmm-reserve-mb / MAYA_HY4_VMM_RESERVE_MB):
+      # wrap cudaMalloc/cudaFree/cudaMemGetInfo at link time (UNIX CUDA only; MSVC has no --wrap).
+      if(UNIX AND TARGET CUDA::cuda_driver)
+        target_sources(maya-hy4 PRIVATE src/hy4/hy4_vmm_pool.cpp)
+        target_link_libraries(maya-hy4 PRIVATE CUDA::cuda_driver)
+        target_link_options(maya-hy4 PRIVATE "-Wl,--wrap=cudaMalloc" "-Wl,--wrap=cudaFree" "-Wl,--wrap=cudaMemGetInfo")
+      endif()
       if(MAYA_ENABLE_CUDA AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
         set(_hy4_sm12x_a "")
         foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)

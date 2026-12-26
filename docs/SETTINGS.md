@@ -3122,6 +3122,7 @@ Engine options, in the config's `"args"`:
 | `--layer-split` | `auto` | the layer split: the layers a GPU holds, comma-separated (`auto`: by each GPU's free VRAM) |
 | `--reserve-gb` | 0.75 | VRAM each GPU keeps free beyond the plan, in GB of 10^9 bytes (4 = 3815 MiB; 4.295 = 4096 MiB) |
 | `--chunk` | `auto` | prompt tokens a forward takes at most. `auto` (no `--chunk`): the engine's plan takes the largest of 4096, 2048 and 1024 at every start whose plan comes to what 1024's does - the same layout (tensor parallel stays tensor parallel), the same rows of the cache, pictures as large; where a larger chunk would cost one of these, the next smaller is taken (`INFO prompt chunk: N tokens`). Larger chunks read long prompts faster: a chunk has a fixed cost, and the experts that are not in VRAM are sent to the GPU once a chunk. What it costs: about 1.2 GB of VRAM for every 1024 tokens of chunk on each GPU that runs layers (about 3.5 GB more at 4096 than at 1024; with `--mtp` on tensor parallel as much again on the head's GPU for the block's own pass, where that fits - else the pass runs in line, said). On a PC whose routed experts do not all fit in VRAM that room holds fewer of them, so more are computed on the CPU while the model answers. `--chunk N` sets one by hand (the setup and the Models page keep it); a chunk given by hand that tensor parallel cannot hold falls to the layer split, as before. The chunk changes the prompt's rounding (as `--prefill N` does for GLM): the same chunk gives the same answers, another chunk can give another greedy answer |
+| `--vram-vmm-reserve-mb` | off (0) | CUDA/Linux only: reserve a static CUDA VMM arena of `free - N` MiB on each GPU the engine touches, so physical VRAM is taken at startup and runtime `cudaMalloc` draws from the arena (`cudaMemGetInfo` reports arena remaining). `0` = off, byte-identical to the default. Needs ~200 MiB of outside room for the driver; 1024 for large 512K + vision setups. See the `MAYA_HY4_VMM_*` settings below |
 | `--vram-experts` | 1 (as many as fit) | the share of each layer's routed experts kept in VRAM, 0 to 1; the rest run on the CPU lane |
 | `--cpu-threads` | one a physical core but the first | the CPU lane's threads besides the calling one |
 | `--profile` | - | an expert profile (uint32 routings, [layers][experts]): each layer's most routed experts are the ones in VRAM |
@@ -3332,6 +3333,22 @@ the last bits of every answer, slots on or off: the test says so and claims the 
 | `MAYA_HY4_SLOT_MIN` | 1024 | the shortest conversation set aside (tokens) |
 | `MAYA_HY4_SLOT_RING` | 4096 | the ring rows a conversation keeps (positions before its end): how far back before its end it can be taken (less 512); each 4096 costs ~0.25 GB a conversation |
 | `MAYA_HY4_SLOT_DAYS` | 7 | a slot unused for this many days is removed at start, and so is any file not this model's or this engine version's, or incomplete; QUIT writes the conversations in RAM to the folder (the server gives it `MAYA_ENGINE_QUIT_S`) |
+
+## Hy4-Flash: built-in CUDA VMM static VRAM pool
+
+Opt-in (`--vram-vmm-reserve-mb N`, or the environment variable below; `0`/unset = off and every allocation uses the
+real CUDA runtime). On Linux CUDA builds only (link-time `--wrap=cudaMalloc/cudaFree/cudaMemGetInfo`, linked against
+`CUDA::cuda_driver`); HIP, SYCL and MSVC builds are untouched. When on, each GPU the engine touches gets a VMM arena
+of `free - N` MiB on first use, reserved up front (`cuMemCreate`/`cuMemAddressReserve`/`cuMemMap`/`cuMemSetAccess`),
+with a host-side first-fit free list, adjacent-block coalescing and bump rollback; `cudaMemGetInfo` reports the pool's
+remaining bytes so the engine's own VRAM planner stays consistent. Leave at least ~200 MiB of reserve (the driver and
+CUDA context need memory beside the pool; large 512K + vision setups use 1024). Allocations are wrapped only for
+runtime `cudaMalloc`, so memory allocated inside CUDA libraries is unaffected.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_HY4_VMM_RESERVE_MB` | off (0) | MiB each used GPU keeps free outside the pool; `0` or unset = off. `--vram-vmm-reserve-mb N` sets this variable |
+| `MAYA_HY4_VMM_LOG` | off | path for a pool log (`VMM pool:` arena creation / OOM and `STAT gpu ...` at process exit); stderr when unset |
 
 The log says what happened (`hy4 slots: saved / took back / wrote ...`, the server's `[maya] sessions: ...`).
 

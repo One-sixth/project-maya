@@ -3689,6 +3689,20 @@ int hy4_main_impl(int argc, char** argv) {
             o.reserve_gb_each = vals.size() > 1 ? vals : std::vector<double>();
             o.reserve_given   = true;
         }
+        else if (a == "--vram-vmm-reserve-mb") {   // 每卡 VMM 池 = free - N MB（0/不设 = 关闭）
+            const std::string v = next();
+            char* end = nullptr;
+            const long long x = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || x < 0 || x > (1LL << 20)) {
+                std::fprintf(stderr, "--vram-vmm-reserve-mb: an integer from 0 to 1048576 (0 = off)\n");
+                return 2;
+            }
+#if defined(_WIN32)
+            _putenv_s("MAYA_HY4_VMM_RESERVE_MB", v.c_str());
+#else
+            setenv("MAYA_HY4_VMM_RESERVE_MB", v.c_str(), 1);
+#endif
+        }
         else if (a == "--room-report") o.room_report = true;
         else if (a == "--chunk") {   // (auto, the default: the engine's plan picks it)
             const std::string v = next();
