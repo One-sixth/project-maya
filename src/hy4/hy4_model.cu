@@ -2324,8 +2324,8 @@ struct Model::Impl {
             const char* v = std::getenv("HY4_PSTREAM_VERIFY");
             if (v && std::atoi(v) != 0) ps_verify();
         }
+        sp_release();   // (HY4_SPLITPIPE: join worker before its rx/view and sh[1] buffers go away)
         pp_release();   // (HY4_PP: thread B stopped, its buffers back)
-        sp_release();   // (HY4_SPLITPIPE: join worker before its rx/view buffers go away)
         if (hs_crew) {
             hs_abort.store(true, std::memory_order_relaxed);
             if (hs_freq) *(volatile unsigned*) hs_freq = hs_seq + 0x40000000u;
@@ -19163,6 +19163,20 @@ struct Model::Impl {
                     (void) cudaGetLastError(); err = "SplitPipe: rx free event[" + std::to_string(k) + "]"; okay = false;
                 }
         }
+        // (S4c P0-A) sp_worker runs stage1 with t_pp_stage=1 -> shost()/sst() use sh[1].  HY4_PP is off in a
+        // SplitPipe load, so pp_init never allocated sh[1].  Mirror sh[0]'s pinned buffers here; without them
+        // the worker copies routing ids into a null pointer and the round fails.
+        if (okay && sh[0].h_ids) {
+            StageHost& s1 = sh[1];
+            if (cudaMallocHost(&s1.h_ids, sizeof(int) * Tc * 16) != cudaSuccess) okay = false;
+            if (okay && sh[0].h_w)      okay = cudaMallocHost(&s1.h_w, sizeof(float) * Tc * 16) == cudaSuccess;
+            if (okay && sh[0].h_lat)    okay = cudaMallocHost(&s1.h_lat, sizeof(float) * Tc * g.n_lat) == cudaSuccess;
+            if (okay && sh[0].h_cpu)    okay = cudaMallocHost(&s1.h_cpu, sizeof(float) * Tc * g.n_lat) == cudaSuccess;
+            if (okay && sh[0].h_pmap)   okay = cudaMallocHost(&s1.h_pmap, sizeof(int) * g.n_expert) == cudaSuccess;
+            if (okay && sh[0].h_stage)  okay = cudaMallocHost(&s1.h_stage, stage_blob * kStage) == cudaSuccess;
+            if (!okay) { (void) cudaGetLastError(); err = "SplitPipe: stage1 StageHost buffers not allocated"; }
+        }
+
         // Per-view independent pos, seeded from h_pos (matches the baseline on a first read).
         const size_t hpos_b = sizeof(int) * 3 * (size_t) Tc;
         if (okay) {
@@ -19213,6 +19227,18 @@ struct Model::Impl {
         sp.pf_ok = false;
         sp.dead = false;
         (void) cudaSetDevice(restore_dev);
+        // (S4c P0-A) release the stage1 StageHost buffers mirrored in sp_alloc (HY4_PP is off here).
+        {
+            StageHost& s1 = sh[1];
+            if (s1.h_ids)   cudaFreeHost(s1.h_ids);
+            if (s1.h_w)     cudaFreeHost(s1.h_w);
+            if (s1.h_lat)   cudaFreeHost(s1.h_lat);
+            if (s1.h_cpu)   cudaFreeHost(s1.h_cpu);
+            if (s1.h_pmap)  cudaFreeHost(s1.h_pmap);
+            if (s1.h_stage) cudaFreeHost(s1.h_stage);
+            if (s1.h_pmap2) cudaFreeHost(s1.h_pmap2);
+            s1 = StageHost();
+        }
     }
     // Fill stage-1's view from CURRENT live binding (== bound slot, whose forward prologue already updated
     // tokens/end/mtp_*/hot).  Must be called AFTER stage0's win_begin+run_layers so stage0's host writes are captured.

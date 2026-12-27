@@ -2166,7 +2166,6 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
                     if (!m.sp_wait_job(sp_pf_job, slot, err)) { sp_pf_job = -1; ok = false; break; }
                     sp_pf_job = -1;
                 }
-                m.sync_all();
                 m.seq_bind(slot);
                 if (!m.sp_prefill_stage0(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, err)) { ok = false; break; }
                 sp_pf_job = m.sp_prefill_submit(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0,
@@ -2939,11 +2938,12 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             bool more = true;
             int next = -1;
             const Req& r = cs.r;
-            const bool skip_lg = greedy_top(r) && m.has_row_top();
-            const bool gpu_samp_on = !(std::getenv("HY4_GPU_SAMPLE") && std::atoi(std::getenv("HY4_GPU_SAMPLE")) == 0);
-            const bool gpu_samp = !skip_lg && gpu_samp_on && plain_sampling(r) && m.has_row_sample();
-            const bool gpu_topk = !skip_lg && !gpu_samp && gpu_samp_on && r.temperature > 0.0f &&
-                                  !mm3::sample::penalised(r) && r.top_k > 0 && r.top_k <= 64 && m.has_row_sample();
+            // SplitPipe's head_tail always copies logits into lgw (logits_out != nullptr), so it never fills
+            // h_top / h_samp on the head GPU - the GPU-side top/sample fast path of decode_round is unavailable
+            // here and must sample from lgw on the host (as before v1.2.43's fast path).
+            const bool skip_lg = false;
+            const bool gpu_samp = false;
+            const bool gpu_topk = false;
             const bool no_lg = skip_lg || gpu_samp || gpu_topk;
             const bool plain = plain_sampling(r);
             const int V = m.vocab();
@@ -3142,7 +3142,6 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 for (int s : sp_slots) {
                     RunSlot& R = S[(size_t) s];
                     if (R.cs.ended) continue;
-                    m.sync_all();
                     m.seq_bind(s);
                     try { sp_submit(R, s); }
                     catch (const std::exception& e) { R.cs.err = e.what(); R.cs.ended = true; R.spjob = -1; }
