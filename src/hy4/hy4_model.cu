@@ -505,6 +505,7 @@ struct Gpu {
     bool sm120a_ok = false;     // true iff compiled sm_120a/121a cubin matches this device's exact binaryVersion
     int sH = 64, sFF = 0, sFFE = 0;   // (its scratch's most heads, widest FFN & routed expert rows; 0: model's)
     bool helper_only = false;          // (true on helper-only head_gpu: attn/dense-FFN buffers only need W rows!)
+    bool helper_min_scratch = false;   // (HY4_HS_HELPER_SCRATCH=1: helper split peer takes only the expert-path scratch)
     double bw = 0;              // its memory's measured GB/s (a copy within it)
     double comp = 0;            // its measured compute throughput (T-ops/s under concurrent load)
     cudaStream_t s = nullptr;
@@ -3672,6 +3673,7 @@ struct Model::Impl {
                         gp.sFF = 0;
                         gp.sFFE = 0;
                         gp.helper_only = false;
+                        gp.helper_min_scratch = false;
                     }
                 };
                 // the MTP block's pass over a prompt chunk beside the next chunk: on a scratch of its own on the head's
@@ -4108,6 +4110,10 @@ struct Model::Impl {
         if (n <= 0) n = hs_stage_static_env() ? 160 : kStage;
         return std::max(16, std::min(256, n));
     }
+    static bool hs_helper_scratch_env() {
+        const char* v = std::getenv("HY4_HS_HELPER_SCRATCH");
+        return v != nullptr && *v && std::atoi(v) != 0;
+    }
 
     bool helper_split(const std::vector<int>& devs, std::vector<double>& free_b, std::string& err, bool forced) {
         (void) err;
@@ -4226,7 +4232,11 @@ struct Model::Impl {
             n_lead = std::max(0, std::min(n_lead, std::atoi(e)));
         if (n_lead >= g.n_expert) { undo_sub(); return false; }   // (all experts fit on lead alone)
         const double cold_exp_b = sum_eb * (double) (g.n_expert - n_lead);
-        const double peer_free = free_b[(size_t) peer];
+        const bool helper_scratch = hs_helper_scratch_env();
+        const double scratch_refund = helper_scratch
+            ? (double) (arena_bytes() > helper_scratch_bytes() ? arena_bytes() - helper_scratch_bytes() : 0)
+            : 0.0;
+        const double peer_free = free_b[(size_t) peer] + scratch_refund;
         const bool peer_all = peer_free >= all_exp_b + hs_keep;
         if (!peer_all && peer_free < cold_exp_b + hs_keep) {
             const bool host_req = [] {
@@ -4343,6 +4353,7 @@ struct Model::Impl {
             gp.sFF = 0;
             gp.sFFE = 0;
             gp.helper_only = false;
+            gp.helper_min_scratch = false;
         }
         const int N = std::min<int>(n_tp, (int) devs.size());
         if (N < 2) {
@@ -6436,6 +6447,35 @@ struct Model::Impl {
             at += b;
             return true;
         };
+        // (HY4_HS_HELPER_SCRATCH=1: the helper split peer only runs the routed-expert path, so it needs the expert
+        //  buffers and the staging slots - not attention, hyper-connections, Engram or KV picks.  The same field order
+        //  in the plan's helper_scratch_bytes() and load's scratch() keeps the refund exact.)
+        if (gp.helper_min_scratch) {
+            (void) (take(gp.y, T * E) && take(gp.rw, T * 16) && take(gp.ids, T * 16) &&
+                    take(gp.lat, T * lat) && take(gp.latout, T * latout_w) &&
+                    take(gp.xq, W * qk) && take(gp.xd, W * qk / 32) &&
+                    take(gp.x2q, 2 * W * lat) && take(gp.x2d, 2 * W * lat / 32) &&
+                    take(gp.eh, 16 * W * ffe_full) && take(gp.ehq, 16 * W * ffe_full) &&
+                    take(gp.ehd, 16 * W * ffe_full / 32) && take(gp.part, 16 * W * lat) &&
+                    take(gp.grp_ptr, 16 * W + 1) && take(gp.plan, 16) &&
+                    take(gp.grp_start, 16 * W + 2) && take(gp.grp_ent, 16 * W) &&
+                    take(gp.n_groups, 1) &&
+                    take(gp.xh16, xh16_cnt) && take(gp.wband, kBand) &&
+                    take(gp.sh16, 16 * Ts * ffe) &&
+                    take(gp.sy, sy_floats) && take(gp.bounds, 1025) &&
+                    take(gp.pf_tiles, 16 * Ts / 32 + 1024) && take(gp.pf_ntiles, 1) &&
+                    take(gp.stok, 16 * Ts) && take(gp.srow, 16 * Ts) &&
+                    (!lat16_on || take(gp.lat16, T * lat)) &&
+                    (stage_b == 0 || take(gp.stage, stage_b)));
+            if (assign) {
+                gp.xh16_n = xh16_cnt;
+                gp.max_gemm_T = (int) As;
+                gp.sS_n = att;
+                gp.cT = T;
+                gp.wcache = nullptr;
+            }
+            return at;
+        }
         (void) (take(gp.x, x_floats) && take(gp.cur, T * E) && take(gp.post, T * hc) &&
                take(gp.xa, As * E) && take(gp.qa, As * g.q_lora) && take(gp.qr, As * g.q_lora) &&
                take(gp.q, As * H * g.k_mla) && take(gp.qcat, As * H * g.kv_row()) &&
@@ -6496,8 +6536,8 @@ struct Model::Impl {
         if (use_blas && gp.cc >= 70 && gp.cc < 80) (void) cublasSetMathMode(gp.blas, CUBLAS_TENSOR_OP_MATH);
 #endif
         // (the second stream: only for a GPU's own scratch - not for a size-only pass, arena_bytes' stand-in GPU)
-        gp.ixf = !only_bytes && (hs_on ? ix_fork == 1 : fork_wanted(gp.dev, ix_fork));
-        gp.atf = !only_bytes && (hs_on ? attn_fork == 1 : fork_wanted(gp.dev, attn_fork));
+        gp.ixf = !only_bytes && !gp.helper_min_scratch && (hs_on ? ix_fork == 1 : fork_wanted(gp.dev, ix_fork));
+        gp.atf = !only_bytes && !gp.helper_min_scratch && (hs_on ? attn_fork == 1 : fork_wanted(gp.dev, attn_fork));
         gp.hand1 = !only_bytes && env_tri("HY4_TP_HAND_INLINE") != 0 && one_stream(gp.dev);
         if (!only_bytes && !gp.s4 && (gp.ixf || gp.atf)) {
             CK(cudaStreamCreateWithFlags(&gp.s4, cudaStreamNonBlocking));
@@ -6507,7 +6547,7 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&gp.evg, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&gp.eve, cudaEventDisableTiming));
         }
-        if (!only_bytes && !gp.s5 && (pf_mode != 0 || l2_ra)) {
+        if (!only_bytes && !gp.helper_min_scratch && !gp.s5 && (pf_mode != 0 || l2_ra)) {
             CK(cudaStreamCreateWithFlags(&gp.s5, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&gp.evp, cudaEventDisableTiming));
             void* sink = nullptr;
@@ -6527,7 +6567,8 @@ struct Model::Impl {
         }
         if (!gp.alloc(gp.arena, at + pad_b, err)) return false;
         gp.arena_b = at + pad_b;
-        k::hc_reserve(Tc);   // (the hyper-connections' buffers for a chunk's rows: never grown inside a forward)
+        if (!gp.helper_min_scratch)
+            k::hc_reserve(Tc);   // (the hyper-connections' buffers for a chunk's rows: never grown inside a forward)
         if (!abl_dir.empty()) {
             if (!gp.alloc(gp.abl_r, abl_dir.size(), err)) return false;
             CK(cudaMemcpy(gp.abl_r, abl_dir.data(), abl_dir.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -6541,7 +6582,7 @@ struct Model::Impl {
         gp.stage_b = stage_b;
         // (KV streaming: the picked rows' buffer, its starts and the union's slot table - their own allocations, out
         //  of the arena a picture borrows: the starts and the slot table (all -1) must outlive a picture)
-        if (kv_res() > 0 && !(gp.alloc(gp.kpick, (size_t) kSub * maxk * kv_rb() / 2, err) &&
+        if (!gp.helper_min_scratch && kv_res() > 0 && !(gp.alloc(gp.kpick, (size_t) kSub * maxk * kv_rb() / 2, err) &&
                               gp.alloc(gp.plo, (size_t) kSub, err) && gp.alloc(gp.pslot, (size_t) o.max_ctx, err) &&
                               gp.alloc(gp.pcount, 1, err) && gp.alloc(gp.plist, (size_t) kSub * maxk, err) &&
                               gp.alloc(gp.pkeys, (size_t) kSub * maxk, err) && pick_starts(gp, (int) maxk, err)))
@@ -6595,6 +6636,18 @@ struct Model::Impl {
         Gpu t;
         t.sH = sH;
         t.sFF = sFF;
+        size_t n = 0;
+        std::string e;
+        scratch(t, e, &n);
+        return n;
+    }
+    // (HY4_HS_HELPER_SCRATCH=1: the scratch()/carve() bytes for the helper split peer's expert path, so the plan's
+    //  refund and load's allocation are computed from the same branch and agree exactly)
+    size_t helper_scratch_bytes() {
+        Gpu t;
+        t.sH = 64;
+        t.sFF = 0;
+        t.helper_min_scratch = true;
         size_t n = 0;
         std::string e;
         scratch(t, e, &n);
@@ -6761,6 +6814,7 @@ struct Model::Impl {
                     gp.sFF = 0;
                     gp.sFFE = 0;
                     gp.helper_only = false;
+                    gp.helper_min_scratch = false;
                 }
                 kv_fmt = kv_fmt_of(o.kv);
                 vgeo = vgeo0;
@@ -7286,7 +7340,9 @@ struct Model::Impl {
                     part |= l.gpu == (int) gi && l.partial();
                 }
                 const bool hs_stage = hs_on && hs_host && (int) gi == hs_peer;
+                const bool hs_helper = hs_on && (int) gi == hs_peer && hs_helper_scratch_env();
                 const bool need_stage = part || hs_stage;
+                G[gi].helper_min_scratch = hs_helper;
                 if (used && !scratch(G[gi], err, nullptr, need_stage ? blob * stage_slots() : 0)) return false;
                 if (hs_stage) {
                     CK(cudaSetDevice(G[gi].dev));
@@ -17787,7 +17843,15 @@ struct Model::Impl {
         }
         // Helper split half-chunk ping-pong prompt overlap: splits prompt chunk T into two halves (T0, T1) so
         // Lead's dense attention for one half overlaps Peer's cold routed experts for the other across all MoE layers.
-        if (hs_pp_on && hs_on && !maya::ablcap::on() && T >= 512 && ((T + 1) / 2) <= ta() && !prof && !wprof && !do_hs_prof &&
+        // HY4_HS_PP_BIG=1 (opt-in, default off) also uses the halves when a half is larger than attn_sub/ta(): attention
+        // and dense FFN then run in ta() sub-chunks so the existing scratch stays bounded.
+        const bool hs_pp_big = [] {
+            const char* e = std::getenv("HY4_HS_PP_BIG");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const int A = ta();
+        if (hs_pp_on && hs_on && !maya::ablcap::on() && T >= 512 &&
+            (((T + 1) / 2) <= A || (hs_pp_big && A > 2 * W && T > A)) && !prof && !wprof && !do_hs_prof &&
             !dump && !inject && g.n_dense_lead < g.n_layer) {
             const int T0 = T / 2, T1 = T - T0;
             Gpu& gp = G[(size_t) hs_lead];
@@ -17811,33 +17875,79 @@ struct Model::Impl {
             });
             hs_running = true;
 
+            const bool pp_sub = hs_pp_big && A > 2 * W && ((T + 1) / 2) > A;
+            // (wc_on/wc_map are main-thread-only here: the ping-pong peer worker runs experts on its own thread and
+            //  calls mm() -> wc_get(), so enabling the F16 matrix cache during sub-chunks would race with it.  Leave
+            //  wc_reset(false); each sub-chunk decodes its own matrices.)
+            auto pp_sub_span = [&](int Th, auto&& one) -> bool {
+                if (Th <= A) return one(0, Th);
+                for (int rr = 0; rr < Th;) {
+                    const int rem = Th - rr;
+                    int ts = std::min(A, rem);
+                    if (rem > A && rem - A <= W) ts = rem - (W + 1);   // keep the tail a prompt (T > W)
+                    if (!one(rr, ts)) return false;
+                    rr += ts;
+                }
+                return true;
+            };
             auto run_attn_half = [&](Layer& l, int h) -> bool {
                 const int r0 = h * T0, Th = h == 0 ? T0 : T1;
-                float* const sx = gp.x;
-                int* const sp = gp.pos;
-                gp.x = sx + (size_t) r0 * hc * E;
-                gp.pos = sp + r0;
-                bool ok_h = true;
-                if (l.eg >= 0 && !engram(l, gp, Th, err, r0)) ok_h = false;
-                if (ok_h && !attention(l, gp, Th, p0 + r0, err)) ok_h = false;
-                gp.x = sx;
-                gp.pos = sp;
-                return ok_h;
+                if (!pp_sub) {
+                    float* const sx = gp.x;
+                    int* const sp = gp.pos;
+                    gp.x = sx + (size_t) r0 * hc * E;
+                    gp.pos = sp + r0;
+                    bool ok_h = true;
+                    if (l.eg >= 0 && !engram(l, gp, Th, err, r0)) ok_h = false;
+                    if (ok_h && !attention(l, gp, Th, p0 + r0, err)) ok_h = false;
+                    gp.x = sx;
+                    gp.pos = sp;
+                    return ok_h;
+                }
+                auto one = [&](int rr, int ts) -> bool {
+                    Gpu gs = gp;
+                    gs.x = gp.x + (size_t) (r0 + rr) * hc * E;
+                    gs.pos = gp.pos + (r0 + rr);
+                    gs.lo = gp.lo + (r0 + rr);
+                    gs.nk = gp.nk + (r0 + rr);
+                    if (l.eg >= 0 && !engram(l, gs, ts, err, r0 + rr)) return false;
+                    if (!attention(l, gs, ts, p0 + r0 + rr, err)) return false;
+                    gp.eg_armed = gs.eg_armed;
+                    gp.pf_early_il = gs.pf_early_il;
+                    return true;
+                };
+                return pp_sub_span(Th, one);
             };
             // Lead dense layers (L[0 .. n_dense_lead-1]) on XTX alone
             for (int il = 0; il < g.n_dense_lead; ++il) {
                 Layer& l = L[(size_t) il];
                 for (int h = 0; h < 2; ++h) {
                     const int r0 = h * T0, Th = h == 0 ? T0 : T1;
-                    float* const sx = gp.x;
-                    int* const sp = gp.pos;
-                    gp.x = sx + (size_t) r0 * hc * E;
-                    gp.pos = sp + r0;
-                    const bool ok_d = (l.eg < 0 || engram(l, gp, Th, err, r0)) &&
-                                      attention(l, gp, Th, p0 + r0, err) && ffn(l, gp, Th, err);
-                    gp.x = sx;
-                    gp.pos = sp;
-                    if (!ok_d) { hs_stop(false); return false; }
+                    if (!pp_sub) {
+                        float* const sx = gp.x;
+                        int* const sp = gp.pos;
+                        gp.x = sx + (size_t) r0 * hc * E;
+                        gp.pos = sp + r0;
+                        const bool ok_d = (l.eg < 0 || engram(l, gp, Th, err, r0)) &&
+                                          attention(l, gp, Th, p0 + r0, err) && ffn(l, gp, Th, err);
+                        gp.x = sx;
+                        gp.pos = sp;
+                        if (!ok_d) { hs_stop(false); return false; }
+                    } else {
+                        auto one = [&](int rr, int ts) -> bool {
+                            Gpu gs = gp;
+                            gs.x = gp.x + (size_t) (r0 + rr) * hc * E;
+                            gs.pos = gp.pos + (r0 + rr);
+                            gs.lo = gp.lo + (r0 + rr);
+                            gs.nk = gp.nk + (r0 + rr);
+                            const bool ok_d = (l.eg < 0 || engram(l, gs, ts, err, r0 + rr)) &&
+                                              attention(l, gs, ts, p0 + r0 + rr, err) && ffn(l, gs, ts, err);
+                            gp.eg_armed = gs.eg_armed;
+                            gp.pf_early_il = gs.pf_early_il;
+                            return ok_d;
+                        };
+                        if (!pp_sub_span(Th, one)) { hs_stop(false); return false; }
+                    }
                 }
             }
             // MoE layers (L[n_dense_lead .. n_layer-1]) with half-chunk ping-pong overlap

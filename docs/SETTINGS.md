@@ -3315,6 +3315,12 @@ that chunk falls back to the original path. The default static-off path is uncha
 On the `HY4_HS_HOST` fetch path each layer's experts carry an owner unit, so `fetch_resolve` counts only that unit's
 routed picks in its fetch statistics (the `maya-hy4: GPU fetch (...): ... routed picks ...` line's VRAM/lane shares);
 paths without an owner table keep counting every pick as before. No option or answer change.
+`HY4_HS_HELPER_SCRATCH=1` (opt-in, default off) gives the helper split's peer GPU only the routed-expert path's scratch
+(no attention, hyper-connection, Engram or KV-pick buffers) and refunds the difference to its cold-expert VRAM slots in
+the plan; the plan's refund and load's allocation come from the same `carve()` branch. `HY4_HS_PP_BIG=1` (opt-in,
+default off) lets the half-chunk ping-pong prompt path run when a half exceeds `HY4_ATTN_SUB`/`ta()`: attention and dense
+FFN then run in `ta()` sub-chunks so the existing scratch stays bounded (active when `ta() > 2 * W` and `T > ta()`).
+Both default off paths are unchanged byte for byte.
 
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
