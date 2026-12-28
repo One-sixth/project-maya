@@ -9430,7 +9430,7 @@ struct Model::Impl {
         return on;
     }
     bool attn_prompt(Layer& l, Gpu& gp, int t0, int ts, int64_t p0, bool all, float scale, Deq& dq,
-                     bool qcat_f16 = false, bool o_f16 = false, bool attn_fp8 = false, const uint8_t* q8_base = nullptr,
+                     bool qcat_f16 = false, bool o_f16 = false, bool attn_fp8 = false, uint8_t* q8_scratch = nullptr,
                      int max_rows_hint = 0, int out_T_tot = 0, bool* out_packed = nullptr, int64_t vlo = -1) {
         const int H = l.H, KR = g.kv_row(), KL = g.kv_lora, maxk = g.ix_top_k + g.ix_kpool;
         const int64_t P0 = p0 + t0, k1 = P0 + ts;
@@ -9840,7 +9840,7 @@ struct Model::Impl {
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
             if (!replay_skip)
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                            l.hs_store());
+                            l.hs_store(cur_));
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
                 const int D = g.ix_dim, KP = g.ix_kpool;
@@ -9981,9 +9981,9 @@ struct Model::Impl {
             k::rmsnorm(gp.ik, ix_D, T, ix_D, l.ix_k_norm, g.eps, gp.ik, ix_D, s);
             ok = ok && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * ix_D}, {&l.ix_gate, gp.ivt + ix_D, (size_t) 2 * ix_D}},
                                 gp.ik, ix_D, T, false);
+            const int64_t last = p0 + T - 1, g0 = p0 / ix_KP, g1 = (last + 1) / ix_KP;
             if (!replay_skip) {
                 k::store_rows(gp.ivt, T, 2 * ix_D, l.ivg, ring, gp.pos, s, ix_f16());
-                const int64_t last = p0 + T - 1, g0 = p0 / ix_KP, g1 = (last + 1) / ix_KP;
                 if (g1 > g0)
                     k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), ix_KP, ix_D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
                                l.pooled, s, ix_f16());
@@ -10303,10 +10303,10 @@ struct Model::Impl {
                                     gp.ik, D, T, ik_pre);
                 dbg("indexer_gate", l.il, gp, gp.ivt, T, 2 * D, D, D);
                 dbg("indexer_q", l.il, gp, gp.iq, T, (size_t) IH * D);
+                // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
+                const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                 if (!replay_skip) {
                     k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, ix_f16());
-                    // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
-                    const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                     if ((t_tp_cap || hs_capturing) && T <= W)
                         k::ix_pool_dev(l.ivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, l.pooled, si,
                                        ix_f16());
@@ -18378,7 +18378,8 @@ struct Model::Impl {
             };
             const int A = (T > W && !maya::ablcap::on()) ? ta() : T;
             if (A < T) {   // (HY4_ATTN_SUB: the attention's rows a sub-chunk at a time - a view of the chunk's)
-                wc_reset(true);   // (the layer's matrices decoded once for its sub-chunks)
+                WcResetGuard wc_guard(&wc_state(gp));
+                wc_reset(gp, true);   // (the layer's matrices decoded once for its sub-chunks)
                 for (int r0 = 0; r0 < T; r0 += A) {
                     const int ts = std::min(A, T - r0);
                     Gpu gs = gp;
@@ -18391,7 +18392,6 @@ struct Model::Impl {
                     gp.eg_armed = gs.eg_armed;
                     gp.pf_early_il = gs.pf_early_il;
                 }
-                wc_reset(false);
                 lap(l.swa ? "attention, window" : "attention, indexed");
                 if (!l.dense && !ffn(l, gp, T, err)) { hs_stop(false); return false; }
                 lap(l.dense ? "ffn, dense" : "ffn, experts");
@@ -22195,7 +22195,7 @@ bool Model::swa_snap_hit(const int* ids, size_t n_ids, int64_t N,
     return m->swa_snap_hit_impl(ids, n_ids, N, pics, kv_store_ctrl_tag(*this));
 }
 
-std::string Model::slot_identity_for(bool ablated, bool lora_on = false) const {
+std::string Model::slot_identity_for(bool ablated, bool lora_on) const {
     const Impl& I = *m;
     std::string id = std::string("maya-hy4-session-1 engine=") + MAYA_VERSION + " layers=" + std::to_string(I.g.n_layer) +
                      " embd=" + std::to_string(I.g.n_embd) + " kv=" + std::to_string(I.g.kv_row()) +
