@@ -2851,6 +2851,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             RunSlot& s = S[pick];
             Pending& p = waiting.front();
             s.cs.r = p.r; s.cs.pics = std::move(p.pics); s.cs.err.clear();
+            s.cs.finish = "length";   // (multi) never inherit a prior slot's "cancel" / "stop"
             s.cs.extra = Extra{}; s.cs.confs.clear();    // once per admitted request (same as N=1 serve)
             s.cs.kv_writer = kw[pick].get(); s.cs.kv_pack = pack;
             s.cs.kv_rid.clear(); s.cs.kv_saved = 0; s.cs.swa_hi = 0;
@@ -2955,7 +2956,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 const int x = cs.drafts[(size_t) i];
                 if (best != x) { next = best >= 0 ? best : 0; break; }
                 ++cs.d_acc;
-                if (in.stop.load()) { cs.finish = "cancel"; more = false; break; }
+                if (stopped(in)) { cs.finish = "cancel"; more = false; break; }
                 if (cs.in_think && x == r.think_end) cs.in_think = false;
                 more = sp_emit(S_, x);
                 cs.state.push_back(x);
@@ -2967,7 +2968,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 const int x = cs.drafts[(size_t) i];
                 if (!(sr.ok && u01(cs.rng) < sr.p_draft)) { next = sr.ok && sr.draw_skip >= 0 ? sr.draw_skip : 0; break; }
                 ++cs.d_acc;
-                if (in.stop.load()) { cs.finish = "cancel"; more = false; break; }
+                if (stopped(in)) { cs.finish = "cancel"; more = false; break; }
                 if (cs.in_think && x == r.think_end) cs.in_think = false;
                 more = sp_emit(S_, x);
                 cs.state.push_back(x);
@@ -2984,7 +2985,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                     next = mm3::sample::draw(d, cs.rng, x); break;
                 }
                 ++cs.d_acc;
-                if (in.stop.load()) { cs.finish = "cancel"; more = false; break; }
+                if (stopped(in)) { cs.finish = "cancel"; more = false; break; }
                 if (cs.in_think && x == r.think_end) cs.in_think = false;
                 more = sp_emit(S_, x);
                 cs.state.push_back(x);

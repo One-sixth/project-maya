@@ -1961,16 +1961,22 @@ class StrataEngine:
 
     def _parse_done(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
+        last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+                "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+            last.update(hits=int(f[9]), lookups=int(f[10]))
         dp = self.dp                                    # the drafts' split (DP just before this DONE; issue #590)
         if dp:
-            self.last.update(dp)
+            last.update(dp)
             self.dp = None
+        # (multi) _ended_itself runs on each request's own thread: keep DONE per-thread so one
+        # request's "cancel" cannot be read as another concurrent request's self-cancel.
+        if self.multi:
+            self._tls.last = last
+        else:
+            self.last = last
 
     @property
     def dp(self) -> dict | None:
@@ -2023,14 +2029,15 @@ class StrataEngine:
         or a sample that failed, a GPU's fault; the reason goes to the engine's log).  It used to be reported as
         "length" (#827); it raises EngineFault, which every API reports as its error - with the END line's reason
         (the failed call, the position) when the engine gave one."""
-        if (self.last or {}).get("finish") != "cancel" or cancel.is_set() or self._asked_end() != ends0 or \
+        last = getattr(self._tls, "last", None) if rid is not None and self.multi else self.last
+        if (last or {}).get("finish") != "cancel" or cancel.is_set() or self._asked_end() != ends0 or \
                 rid in self.__dict__.get("_paused", ()):
             return
         gone = bool(getattr(self, "ended", False))       # (its END line: a GPU's state is unknown, it ends now)
         why = (getattr(self, "end_reason", "") or "") if gone else ""   # (the END line's reason, #827)
         log = getattr(self, "log_path", None)
         raise EngineFault(f"the engine stopped this answer itself because of an error after "
-                          f"{self.last.get('generated', 0)} tokens (not the token limit)"
+                          f"{last.get('generated', 0)} tokens (not the token limit)"
                           + (": a GPU's state is unknown after it" if gone else "")
                           + (f" - {why}" if why else "")
                           + ((f"; more in the engine's log ({log})" if why else
@@ -2448,6 +2455,7 @@ class StrataEngine:
         self._tls.rid = rid
         self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
         self._tls.prefill_tok_s_mean = None             # (own_prefill_tok_s: this request's, from its own PP lines)
+        self._tls.last = None                           # (own DONE: _ended_itself reads per-thread)
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
