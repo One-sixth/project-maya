@@ -514,6 +514,23 @@ struct Layer {
     int grow_k = 0;
 };
 
+struct WcState {
+    bool on = false;
+    size_t used = 0;
+    std::vector<std::pair<const uint8_t*, size_t>> map;
+};
+struct WcResetGuard {
+    WcState* w;
+    explicit WcResetGuard(WcState* s) : w(s) {}
+    ~WcResetGuard() {
+        if (w) {
+            w->on = false;
+            w->used = 0;
+            w->map.clear();
+        }
+    }
+};
+
 struct Gpu {
     int dev = 0;
     int cc = 0, sm_count = 0;   // compute capability (major*10+minor) and SM count
@@ -3283,28 +3300,33 @@ struct Model::Impl {
                                                             : (size_t) 80u << 20;
         return n;
     }
-    bool wc_on = false;
-    size_t wc_used = 0;
-    std::vector<std::pair<const uint8_t*, size_t>> wc_map;   // (a matrix's bytes -> its F16 rows' offset)
-    void wc_reset(bool on) {
+    WcState wc_states[64];   // (per physical GPU: sub-chunk views share their device's state; helper-split lead/peer are on different GPUs)
+    WcState& wc_state(Gpu& gp) {
+        const int d = gp.dev;
+        return wc_states[(size_t) (d >= 0 && d < 64 ? d : 0)];
+    }
+    void wc_reset(Gpu& gp, bool on) {
         static const bool off = std::getenv("HY4_WCACHE") && std::getenv("HY4_WCACHE")[0] == '0';
-        wc_on = on && !off;
-        wc_used = 0;
-        wc_map.clear();
+        WcState& w = wc_state(gp);
+        w.on = on && !off;
+        w.used = 0;
+        w.map.clear();
     }
     // matrix w (rows of k values, n of them) as F16 rows in the cache - decoded at its first use while the cache is on;
     // nullptr: off, or no room (the caller decodes it as before)
     const uint16_t* wc_get(Gpu& gp, int type, const uint8_t* w, size_t ld, int k, int n) {
-        if (!wc_on || gp.wcache == nullptr) return nullptr;
-        for (const auto& [p, off] : wc_map)
+        if (gp.wcache == nullptr) return nullptr;
+        WcState& ws = wc_state(gp);
+        if (!ws.on) return nullptr;
+        for (const auto& [p, off] : ws.map)
             if (p == w) return gp.wcache + off;
         const size_t need = (size_t) k * n;
-        if (wc_used + need > wcache_n()) return nullptr;
+        if (ws.used + need > wcache_n()) return nullptr;
         (void) ld;
-        if (!iq::f16_rows(type, w, k, n, gp.wcache + wc_used, k, gp.s)) return nullptr;
-        wc_map.push_back({w, wc_used});
-        wc_used += (need + 127) / 128 * 128;
-        return gp.wcache + wc_map.back().second;
+        if (!iq::f16_rows(type, w, k, n, gp.wcache + ws.used, k, gp.s)) return nullptr;
+        ws.map.push_back({w, ws.used});
+        ws.used += (need + 127) / 128 * 128;
+        return gp.wcache + ws.map.back().second;
     }
     bool all_exps_q40() const {
         if (g.n_expert <= 0 || g.n_layer <= g.n_dense_lead) return false;
@@ -17732,7 +17754,8 @@ struct Model::Impl {
             };
             const int A = (T > W && !maya::ablcap::on()) ? ta() : T;
             if (A < T) {   // (HY4_ATTN_SUB: the attention's rows a sub-chunk at a time - a view of the chunk's)
-                wc_reset(true);   // (the layer's matrices decoded once for its sub-chunks)
+                WcResetGuard wc_guard(&wc_state(gp));
+                wc_reset(gp, true);   // (the layer's matrices decoded once for its sub-chunks)
                 for (int r0 = 0; r0 < T; r0 += A) {
                     const int ts = std::min(A, T - r0);
                     Gpu gs = gp;
@@ -17744,7 +17767,6 @@ struct Model::Impl {
                     gp.eg_armed = gs.eg_armed;
                     gp.pf_early_il = gs.pf_early_il;
                 }
-                wc_reset(false);
                 lap(l.swa ? "attention, window" : "attention, indexed");
                 if (!l.dense && !ffn(l, gp, T, err)) { on_fail(); return false; }
                 lap(l.dense ? "ffn, dense" : "ffn, experts");
@@ -18174,11 +18196,12 @@ struct Model::Impl {
             hs_running = true;
 
             const bool pp_sub = hs_pp_big && A > 2 * W && ((T + 1) / 2) > A;
-            // (wc_on/wc_map are main-thread-only here: the ping-pong peer worker runs experts on its own thread and
-            //  calls mm() -> wc_get(), so enabling the F16 matrix cache during sub-chunks would race with it.  Leave
-            //  wc_reset(false); each sub-chunk decodes its own matrices.)
+            // The ping-pong peer worker never calls mm()/wc_get() (it runs expert_fat on its own GPU), and WcState is
+            // per physical GPU, so the lead's sub-chunks may decode their layer's F16 matrices once and reuse them.
             auto pp_sub_span = [&](int Th, auto&& one) -> bool {
                 if (Th <= A) return one(0, Th);
+                WcResetGuard wc_guard(&wc_state(gp));
+                wc_reset(gp, true);
                 for (int rr = 0; rr < Th;) {
                     const int rem = Th - rr;
                     int ts = std::min(A, rem);
