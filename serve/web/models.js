@@ -366,6 +366,18 @@ function withLora(tabs, m, d) {
   return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
 }
 
+// Control vector default (cvec=0|1): only where the config loads one, orthogonal to --ablate.
+function withCvec(tabs, m, d) {
+  const c = (m.choices && m.choices.cvec) || {available: false, why: "this model has no control vector"};
+  if (!c.available && !d.cvec && !(m.settings && m.settings.cvec)) return tabs;
+  const row = html`<${Row} label="Control vector" flag="--control-vector" changed=${!same(d.cvec, m.settings.cvec)}
+    hint=${c.available ? "The default for chats and apps that do not choose: projects the loaded control vector. Independent of refusal ablation."
+      : `Not available: ${c.why}.`}>
+    <${Switch} label="Control vector" on=${!!d.cvec} disabled=${!c.available && !d.cvec}
+      onChange=${(v) => setDraft({cvec: v})}/><//>`;
+  return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
+}
+
 function fieldsOf(m, d) {
   const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k])), glm = m.family === "glm";
   const per = Math.max(1, Number(d.parallel) || 1);   // (several answers at once: a cache each)
@@ -890,7 +902,7 @@ function Editor({m}) {
   if (!d) return null;
   const rows = d.envRows || Object.entries(d.env || {});
   const setEnv = (r) => setDraft({envRows: r});
-  const tabs = [...withLora(withAblate(fieldsOf(m, d), m, d), m, d), {label: "Advanced", adv: true}];
+  const tabs = [...withCvec(withLora(withAblate(fieldsOf(m, d), m, d), m, d), m, d), {label: "Advanced", adv: true}];
   const tab = Math.min(MS.tab, tabs.length - 1);
   const sent = toSend(d);
   const keys = Object.keys(s);

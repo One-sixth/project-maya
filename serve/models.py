@@ -757,6 +757,40 @@ def lora_default(cfg: dict) -> bool:
     return d is not None and str(d).strip().lower() in ("1", "on", "true")
 
 
+def cvec_file(cfg: dict) -> Path | None:
+    """The config's control vector file (--control-vector / --cvec), when it is on disk (not Hy4: it uses --ablate)."""
+    if family(cfg) == "hy4":
+        return None
+    args = cfg.get("args") or []
+    for f in (flag(args, "--control-vector"), flag(args, "--cvec")):
+        if f:
+            p = Path(f)
+            if p.is_file():
+                return p
+    return None
+
+
+def cvec_choice(cfg: dict) -> dict:
+    """{"available": bool, "why": ...} - the control-vector switch on the Models page (not Hy4: it uses --ablate)."""
+    if family(cfg) == "hy4":
+        return {"available": False, "why": "Hy4 uses --ablate, not --control-vector"}
+    if cvec_file(cfg) is None:
+        return {"available": False, "why": "no control vector loaded for this model (--control-vector FILE)"}
+    return {"available": True, "why": ""}
+
+
+def cvec_default(cfg: dict) -> bool:
+    """The Models page's default for requests that leave `cvec` out: config sampling.cvec / experimental_speed_projection."""
+    if family(cfg) == "hy4" or cvec_file(cfg) is None:
+        return False
+    samp = cfg.get("sampling") or {}
+    if isinstance(samp.get("cvec"), bool):
+        return samp["cvec"]
+    if isinstance(samp.get("experimental_speed_projection"), bool):
+        return samp["experimental_speed_projection"]
+    return True
+
+
 def choices(cfg: dict) -> dict:
     """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC, and the
     refusal-ablation switch (ablate_choice)."""
@@ -765,6 +799,8 @@ def choices(cfg: dict) -> dict:
     if family(cfg) == "hy4" and (flag(cfg.get("args") or [], "--lora") or
                                  flag(cfg.get("args") or [], "--lora-gguf")):
         out["lora"] = lora_choice(cfg)
+    if cvec_file(cfg) is not None:
+        out["cvec"] = cvec_choice(cfg)
     return out
 
 
@@ -835,6 +871,8 @@ def settings_of(cfg: dict) -> dict:
     out = {"context": _int(ctx_flag, 32768), "gpus": gpus_of(cfg), "env": env,
            # (refusal ablation: the default for requests that leave `ablate` out - ablate_default)
            "ablate": ablate_default(cfg)}
+    if cvec_file(cfg) is not None:                     # (official --control-vector on core/qwen4moe; not Hy4)
+        out["cvec"] = cvec_default(cfg)
     if family(cfg) == "minimax":                       # (maya-mm3's own defaults where the config names none)
         vision, kvs = flag(args, "--vision"), flag(args, "--kv-streaming")
         out.update(images=vision == "on" or (vision is None and mm3_pack_has(cfg, "vision.hidden_size")),
@@ -1096,6 +1134,14 @@ def apply(cfg: dict, settings: dict) -> dict:
                 out["sampling"]["lora"] = True
             else:
                 out["sampling"].pop("lora", None)
+    if fam != "hy4" and "cvec" in settings:
+        if not isinstance(s.get("cvec"), bool):
+            raise ValueError("Control vector: on or off")
+        c = can.get("cvec")
+        if s["cvec"] and (c is None or not c["available"]):
+            raise ValueError("Control vector: " + (c["why"] if c else "no control vector loaded for this model"))
+        if isinstance(out.get("sampling"), dict):
+            out["sampling"]["cvec"] = s["cvec"]
 
     gpus = s.get("gpus")
     # (at least one, but maya-qwen4moe on a PC with no GPU its build takes: the setup writes gpu: [] for that config -

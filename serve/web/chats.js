@@ -67,6 +67,22 @@ export function setLora(on) {
   if (c.messages.length) persist(c);
   emit();
 }
+// Control vector (cvec=0|1): a chat's own switch, orthogonal to ablate and LoRA (only where the engine loaded one).
+// A chat with no explicit cvec pick leaves the key out so the sidebar live default / config / engine default applies.
+export const cvecOf = (c = S.current) => {
+  const v = S.health.cvec || {};
+  if (!v.available) return null;
+  if (c && typeof c.cvec === "boolean" && c.cvecFor === modelId()) return c.cvec;
+  return null;
+};
+export function setCvec(on) {
+  const c = S.current;
+  if (!c) return;
+  c.cvec = !!on;
+  c.cvecFor = modelId();
+  if (c.messages.length) persist(c);
+  emit();
+}
 export function setThinking(level) {
   const c = S.current;
   c.thinking = level;
@@ -453,6 +469,8 @@ export async function answer(resumeJob = null) {
     if (abl !== null) body.ablate = abl;
     const lor = loraExplicitOf(chat);              // (only a chat's own pick goes on the wire; else live/config default decides)
     if (lor !== null) body.lora = lor;
+    const cv = cvecOf(chat);                       // (control vector: orthogonal to ablate; omit = live default)
+    if (cv !== null) body.cvec = cv;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
