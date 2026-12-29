@@ -2112,8 +2112,11 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             else if (lost) from = 0;
         }
         cs.ablated = want_abl;
-        if (cs.swa_hi) state.assign(r.ids.begin(), r.ids.begin() + (long) from);
-        else state.resize(from);
+        // (B3b) With a live/snap prefix `state` already holds ids[0..from); with a
+        // store or weak hit it does not (an empty conversation, or another slot's),
+        // so fill it from the request instead of resizing to zeros.  Both forms give
+        // the same bytes as the original resize on the default path.
+        state.assign(r.ids.begin(), r.ids.begin() + (long) from);
         cs.lora = want_lora;
         held.clear();
         {
