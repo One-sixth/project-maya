@@ -621,6 +621,7 @@ def main() -> int:
         if en is None:
             raise SystemExit("%s: no per_layer_token_embd.weight" % eg.path)
         ei = len(gs) + (1 if mtp is not None else 0) + (1 if dfly is not None else 0) + (1 if vis is not None else 0)
+        tensors[en[0]] = (en[1], en[2], ei, eg.data_start + en[3])
         lines.append("file %d %s" % (ei, os.path.relpath(eg.path, model)))
         lines.append("t %s %s %d %d %d %s" % (en[0], TYPES[en[1]][0], ei, eg.data_start + en[3],
                                              nbytes(en[1], en[2]), " ".join(map(str, en[2]))))

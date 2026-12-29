@@ -258,9 +258,17 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
     const int ib = kQK<T> == 128 ? (kb & 3) : (kb & 7);
     const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb / (kQK<T> / 32)) * Ty<T>::B;
     if constexpr (T == kQ1_0) {   // 128-value block: FP16 scale d at b[0..1], 16 sign bytes at b[2..17]
-        const uint8_t bits = b[2 + ib];
+        const uint8_t* q = b + 2 + 4 * ib;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s.q[i] = (bits >> i) & 1u ? 1 : -1;
+        for (int i = 0; i < 8; ++i) {
+            int w = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int pos = 4 * i + j;
+                w |= ((q[pos >> 3] >> (pos & 7)) & 1u ? 1 : -1) << (8 * j);
+            }
+            s.q[i] = w;
+        }
         s.s0 = s.s1 = 1;
         s.d = h2f(b);
         s.m0 = s.m1 = 0.0f;
@@ -727,10 +735,10 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
     const int ib = kQK<T> == 128 ? (kb & 3) : (kb & 7);
     const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb / (kQK<T> / 32)) * Ty<T>::B;
     if constexpr (T == kQ1_0) {
-        const uint8_t bits = b[2 + ib];
+        const uint8_t bits = b[2 + 4 * ib + p];
         const float d = h2f(b);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) w[j] = (bits >> (8 * p + j)) & 1u ? d : -d;
+        for (int j = 0; j < 8; ++j) w[j] = (bits >> j) & 1u ? d : -d;
         (void) tab;
     } else if constexpr (T == kMXFP4) {
         static constexpr signed char kMxLut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
