@@ -261,13 +261,13 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         const uint8_t* q = b + 2 + 4 * ib;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            int w = 0;
+            uint32_t w = 0;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int pos = 4 * i + j;
-                w |= ((q[pos >> 3] >> (pos & 7)) & 1u ? 1 : -1) << (8 * j);
+                w |= ((q[pos >> 3] >> (pos & 7)) & 1u ? 1u : 0xFFu) << (8 * j);
             }
-            s.q[i] = w;
+            s.q[i] = (int) w;
         }
         s.s0 = s.s1 = 1;
         s.d = h2f(b);
