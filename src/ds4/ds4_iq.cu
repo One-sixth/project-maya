@@ -95,7 +95,10 @@ template <> struct Ty<kQ8_0> { static constexpr int B = 34, TAB = 0, MIN = 0; };
 // sets take it too
 constexpr int kMXFP4 = 39;
 template <> struct Ty<kMXFP4> { static constexpr int B = 17, TAB = 0, MIN = 0; };
-template <int T> constexpr int kQK = T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL || T == kQ4_0 ? 32 : 256;   // values a block
+// ggml's Q1_0 (type 41): 128 values a block, one FP16 scale d and 16 bytes of sign bits (bit j: +d, else -d)
+template <> struct Ty<kQ1_0> { static constexpr int B = 18, TAB = 0, MIN = 0; };
+template <int T> constexpr int kQK = T == kQ1_0 ? 128 : (T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL || T == kQ4_0 ? 32 : 256);   // values a block
+static_assert(sizeof(uint16_t) + 16 == 18, "ggml's Q1_0 block size");
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98 &&
                   sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 && sizeof(block_q4_K) == 144 &&
                   sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110 && sizeof(block_iq1_s) == 50 &&
@@ -252,9 +255,17 @@ __device__ __forceinline__ void iq1_decode(const Raw1& r, int kb, const uint32_t
 }
 template <int T, bool CT = false>
 __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, const uint32_t* tab, Sub& s) {
-    const int ib = kb & 7;
-    const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb >> 3) * Ty<T>::B;
-    if constexpr (T == kMXFP4) {   // codes: value j in byte j's low nibble, j + 16 in its high one (any alignment)
+    const int ib = kQK<T> == 128 ? (kb & 3) : (kb & 7);
+    const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb / (kQK<T> / 32)) * Ty<T>::B;
+    if constexpr (T == kQ1_0) {   // 128-value block: FP16 scale d at b[0..1], 16 sign bytes at b[2..17]
+        const uint8_t bits = b[2 + ib];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s.q[i] = (bits >> i) & 1u ? 1 : -1;
+        s.s0 = s.s1 = 1;
+        s.d = h2f(b);
+        s.m0 = s.m1 = 0.0f;
+        (void) tab;
+    } else if constexpr (T == kMXFP4) {   // codes: value j in byte j's low nibble, j + 16 in its high one (any alignment)
         const uint32_t t[4] = {0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu};   // ggml's kvalues_mxfp4
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -713,9 +724,15 @@ __device__ __forceinline__ float sub_dot_q6k_u6(const Sub& s, const int4& xa, co
 // values [8 p, 8 p + 8) of sub-block kb, as F32 (the prompt sets' tiles): ggml's dequantize_row_* values
 template <int T>
 __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, int p, const uint32_t* tab, float* w) {
-    const int ib = kb & 7;
-    const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb >> 3) * Ty<T>::B;
-    if constexpr (T == kMXFP4) {
+    const int ib = kQK<T> == 128 ? (kb & 3) : (kb & 7);
+    const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb / (kQK<T> / 32)) * Ty<T>::B;
+    if constexpr (T == kQ1_0) {
+        const uint8_t bits = b[2 + ib];
+        const float d = h2f(b);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = (bits >> (8 * p + j)) & 1u ? d : -d;
+        (void) tab;
+    } else if constexpr (T == kMXFP4) {
         static constexpr signed char kMxLut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         const uint32_t e = b[0];
         const float dl = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
@@ -3100,6 +3117,7 @@ bool tc_ok() {
         case kIQ1_M: F(kIQ1_M); break;     \
         case kIQ4_NL: F(kIQ4_NL); break;   \
         case kQ4_0: F(kQ4_0); break;       \
+        case kQ1_0: F(kQ1_0); break;       \
         default: return false;       \
     }
 // ... and the dense matrices' types beside them (the GEMVs, the FP16 rows, decode_values)
@@ -4767,6 +4785,7 @@ int block_bytes(int t) {
         case kIQ1_M: return Ty<kIQ1_M>::B;
         case kIQ4_NL: return Ty<kIQ4_NL>::B;
         case kQ4_0: return Ty<kQ4_0>::B;
+        case kQ1_0: return Ty<kQ1_0>::B;
         default: return 0;
     }
 }
@@ -4789,6 +4808,7 @@ const char* name(int t) {
         case kIQ1_M: return "IQ1_M";
         case kIQ4_NL: return "IQ4_NL";
         case kQ4_0: return "Q4_0";
+        case kQ1_0: return "Q1_0";
         default: return "?";
     }
 }

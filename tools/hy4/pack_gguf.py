@@ -42,6 +42,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import struct
 import sys
 
@@ -57,7 +58,7 @@ TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 2: ("Q4_0", 32, 18), 30: ("BF16", 1
          10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144), 13: ("Q5_K", 256, 176),
          14: ("Q6_K", 256, 210), 16: ("IQ2_XXS", 256, 66), 17: ("IQ2_XS", 256, 74), 18: ("IQ3_XXS", 256, 98),
          19: ("IQ1_S", 256, 50), 20: ("IQ4_NL", 32, 18), 21: ("IQ3_S", 256, 110), 22: ("IQ2_S", 256, 82),
-         23: ("IQ4_XS", 256, 136), 29: ("IQ1_M", 256, 56)}
+         23: ("IQ4_XS", 256, 136), 29: ("IQ1_M", 256, 56), 41: ("Q1_0", 128, 18)}
 
 
 class Gguf(_ds4.Gguf):
@@ -577,6 +578,11 @@ def main() -> int:
                                       "none: left out)")
     ap.add_argument("--engram-eps", type=float, help="the Engram norms' eps (default: the engine's, FP32's machine "
                     "epsilon; 0.0078125: the release run in BF16)")
+    ap.add_argument("--engram-bin", help="reuse an existing engram.bin (for a set whose Engram table is in a "
+                    "separate file): skips generating it from per_layer_token_embd.weight")
+    ap.add_argument("--engram-scales", help="copy this BF16 per-row scales file into the pack and record it in hy4.txt")
+    ap.add_argument("--engram-table", help="GGUF holding per_layer_token_embd.weight (for a set whose Engram table "
+                    "lives in a separate release file): add its file and tensor to tensors.txt")
     a = ap.parse_args()
     model = pathlib.Path(a.model).expanduser().resolve()
     out = pathlib.Path(a.out).expanduser().resolve() if a.out else model / "maya-hy4"
@@ -609,6 +615,15 @@ def main() -> int:
             tensors[name] = (typ, dims, i, g.data_start + off)
     for name, (typ, dims, i, off) in tensors.items():
         lines.append("t %s %s %d %d %d %s" % (name, TYPES[typ][0], i, off, nbytes(typ, dims), " ".join(map(str, dims))))
+    if a.engram_table:
+        eg = Gguf(pathlib.Path(a.engram_table).expanduser().resolve())
+        en = next((x for x in eg.tensors if x[0] == "per_layer_token_embd.weight"), None)
+        if en is None:
+            raise SystemExit("%s: no per_layer_token_embd.weight" % eg.path)
+        ei = len(gs) + (1 if mtp is not None else 0) + (1 if dfly is not None else 0) + (1 if vis is not None else 0)
+        lines.append("file %d %s" % (ei, os.path.relpath(eg.path, model)))
+        lines.append("t %s %s %d %d %d %s" % (en[0], TYPES[en[1]][0], ei, eg.data_start + en[3],
+                                             nbytes(en[1], en[2]), " ".join(map(str, en[2]))))
     need = ["token_embd.weight", "output.weight", "output_norm.weight", "output_hc_fn.weight"]
     need += ["blk.%d.attn_q_a.weight" % il for il in range(geo["n_layer"])]
     missing = [n for n in need if n not in tensors]
@@ -616,7 +631,11 @@ def main() -> int:
         raise SystemExit("the set lacks %s" % ", ".join(missing[:5]))
     # everything checked before anything is written: a refused set leaves no part of a pack (tensors.txt last - the
     # file the engine and the setup look for)
-    ne, engram = engram_bytes(kv, tensors, geo["n_vocab"])
+    if a.engram_bin:
+        engram = pathlib.Path(a.engram_bin).expanduser().resolve().read_bytes()
+        ne = 4 if engram[:4] == b"HYE1" else 0
+    else:
+        ne, engram = engram_bytes(kv, tensors, geo["n_vocab"])
     tok = tokenizer_files(kv)
     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
     for name, text in tok.items():
@@ -627,9 +646,14 @@ def main() -> int:
         (out / "engram.bin").unlink()
     extra = ""
     if engram is not None:
-        sc = engram_scales(model, tensors["per_layer_token_embd.weight"][1][1])
-        if sc:
-            extra += "engram_scales %s\n" % sc
+        if a.engram_scales:
+            scp = pathlib.Path(a.engram_scales).expanduser().resolve()
+            shutil.copy2(scp, out / scp.name)
+            extra += "engram_scales %s\n" % scp.name
+        else:
+            sc = engram_scales(model, tensors["per_layer_token_embd.weight"][1][1])
+            if sc:
+                extra += "engram_scales %s\n" % sc
         if a.engram_eps is not None:
             if not 0.0 < a.engram_eps <= 1.0:
                 raise SystemExit("--engram-eps %r" % a.engram_eps)
