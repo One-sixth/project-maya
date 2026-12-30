@@ -653,6 +653,86 @@ class ClientShapes(unittest.TestCase):
     def prompt_text(self):
         return bytes(i for i in self.engine.last_ids if i < 256).decode("utf-8", "replace")
 
+    def test_ablate_default_sidebar(self):
+        """Sidebar's live `ablate default` switch: no-restart toggle on /api/ablate-default, /health and /props agree,
+        explicit request `ablate` always wins, and the web chat leaves the key out when it has no explicit pick."""
+        svc = self.svc
+        base_info = dict(self.engine.info)
+        orig = self.engine.generate
+        def get(path):
+            with urllib.request.urlopen(self.base + path, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        try:
+            code, b = self.post("/api/ablate-default", {"default": True})
+            self.assertEqual(code, 400, b)                    # no direction loaded
+            self.engine.info = {**base_info, "ablate": 1}
+            code, b = self.post("/api/ablate-default", {"default": "yes"})
+            self.assertEqual(code, 400, b)                    # strict bool
+            code, b = self.post("/api/ablate-default", {"default": True})
+            self.assertEqual(code, 200, b)
+            self.assertTrue(b["ablate"]["default"])
+            health = get("/health")[1]
+            props = get("/props")[1]
+            self.assertTrue(health["ablate"]["default"])
+            self.assertEqual(props["ablate"], health["ablate"])
+            seen = []
+            def spy(ids, max_new, sampling, cancel, embeddings=None):
+                seen.append(dict(sampling))
+                yield from orig(ids, max_new, sampling, cancel, embeddings)
+            self.engine.generate = spy
+            body = {"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+            code, _ = self.post("/v1/chat/completions", body)
+            self.assertEqual(code, 200)
+            self.assertIs(seen[-1].get("ablate"), True)       # live default applies when omitted
+            code, _ = self.post("/v1/chat/completions", {**body, "ablate": False})
+            self.assertEqual(code, 200)
+            self.assertIs(seen[-1].get("ablate"), False)      # explicit false wins over live on
+            code, _ = self.post("/api/ablate-default", {"default": False})
+            self.assertEqual(code, 200, code)
+            self.assertFalse(get("/health")[1]["ablate"]["default"])
+            code, _ = self.post("/v1/chat/completions", body)
+            self.assertEqual(code, 200)
+            self.assertIs(seen[-1].get("ablate"), False)      # live off
+            code, _ = self.post("/v1/chat/completions", {**body, "ablate": True})
+            self.assertEqual(code, 200)
+            self.assertIs(seen[-1].get("ablate"), True)       # explicit true wins over live off
+            # Every API funnels through _answer: three protocols agree on live default and explicit override.
+            code, _ = self.post("/api/ablate-default", {"default": True})
+            self.assertEqual(code, 200, code)
+            for path, make in (
+                ("/v1/responses", lambda abl: {"model": "x", "input": "hi", "store": False, **abl}),
+                ("/v1/messages", lambda abl: {"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}], **abl}),
+            ):
+                code, _ = self.post(path, make({}))
+                self.assertEqual(code, 200, path)
+                self.assertIs(seen[-1].get("ablate"), True, path)
+                code, _ = self.post(path, make({"ablate": False}))
+                self.assertEqual(code, 200, path)
+                self.assertIs(seen[-1].get("ablate"), False, path)
+            # /api/ablate-default guards: JSON only, same-origin only, strict bool.
+            req = urllib.request.Request(self.base + "/api/ablate-default", data=b'{"default": true}',
+                                         headers={"Content-Type": "text/plain"})
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req, timeout=30)
+            self.assertEqual(e.exception.code, 415)
+            req = urllib.request.Request(self.base + "/api/ablate-default", data=b'{"default": true}',
+                                         headers={"Content-Type": "application/json", "Origin": "https://elsewhere.example"})
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req, timeout=30)
+            self.assertEqual(e.exception.code, 403)
+            code, _ = self.post("/api/ablate-default", {})
+            self.assertEqual(code, 400)
+        finally:
+            self.engine.generate = orig
+            self.engine.info = base_info
+            svc.ablate_default_override = None
+        side = (ROOT / "serve/web/sidebar.js").read_text(encoding="utf-8")
+        chats = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
+        css = (ROOT / "serve/web/app.css").read_text(encoding="utf-8")
+        self.assertIn("api/ablate-default", side)
+        self.assertIn(".ablate-default", css)
+        self.assertIn("leave `ablate` out so the server default chain applies", chats)
+
     def test_query_string(self):
         body = {"model": "x", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}
         for path in ("/v1/messages?beta=true", "/v1/chat/completions?api-version=1", "/v1/messages/?beta=true"):

@@ -2229,9 +2229,9 @@ class StrataEngine:
 
     @staticmethod
     def ablate_key(sampling: dict) -> str:
-        """`ablate=1`: this request projects the model's refusal direction out (the request's `ablate`, else the
-        Models page's default for the model, else the Chat's; the engine loaded the direction with --ablate-default off,
-        so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
+        """`ablate=1`: this request projects the model's refusal direction out (the request's explicit `ablate`, else
+        the sidebar's live `ablate default`, else the Models/config/engine default; the engine loaded the direction with
+        --ablate-default off, so a line without the key is the line - and the answer - as before)."""
         return " ablate=1" if sampling.get("ablate") is True else ""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -3829,6 +3829,7 @@ class Service:
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
+        self.ablate_default_override = None           # live sidebar ablate toggle: bool, or None (startup/config default)
         self.lora_default_override = None             # live sidebar LoRA toggle: bool, or None (startup/config default)
         self.cvec_default_override = None             # live sidebar cvec toggle: bool, or None (startup/config default)
         self.fifo = FairLock()
@@ -3968,11 +3969,28 @@ class Service:
 
     def ablate_state(self) -> dict:
         """Refusal ablation as /health and /props tell it: whether the engine loaded a direction (INFO ablate=1), the
-        default for requests that leave `ablate` out (the Models page's), and why it is not there."""
+        effective default for requests that leave `ablate` out (sidebar live > shared/config > engine), and why not."""
         loaded = (getattr(self.engine, "info", None) or {}).get("ablate") == 1
-        return {"available": loaded, "default": loaded and self.sampling_defaults.get("ablate") is True,
+        d = self.ablate_default_override
+        if d is None:
+            d = self.shared.get("ablate")
+        if d is None:
+            d = (self.sampling_defaults or {}).get("ablate")
+        if d is None:
+            d = (getattr(self.engine, "info", None) or {}).get("ablate_default", 0) == 1
+        return {"available": loaded, "default": bool(loaded and d),
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
+
+    def set_ablate_default(self, on: bool) -> dict:
+        """The sidebar's live ablate default (no restart; an explicit request `ablate` always wins)."""
+        if not isinstance(on, bool):
+            raise ValueError("ablate default: true or false")
+        if (getattr(self.engine, "info", None) or {}).get("ablate") != 1:
+            raise ValueError("ablate: this model has no refusal direction loaded (--ablate FILE)")
+        self.ablate_default_override = bool(on)
+        print(f"[maya] ablate default: {'on' if on else 'off'}", flush=True)
+        return self.ablate_state()
 
     def lora_loaded(self) -> bool:
         """Whether the Hy4 engine reported a loaded LoRA GGUF adapter (INFO lora=1)."""
@@ -4241,7 +4259,14 @@ class Service:
             return "has pictures"
         if logprobs_asked(sampling) is not None:
             return "asks for log-probabilities"
-        if sampling.get("ablate", self.sampling_defaults.get("ablate")) is True:
+        abl = sampling.get("ablate")
+        if abl is None and (getattr(self.engine, "info", None) or {}).get("ablate") == 1:
+            abl = self.ablate_default_override
+            if abl is None:
+                abl = (self.shared or {}).get("ablate")
+            if abl is None:
+                abl = (self.sampling_defaults or {}).get("ablate")
+        if abl is True:
             return "uses refusal ablation"
         if sampling.get("lora", self.sampling_defaults.get("lora", self.lora_default_override)) is True:
             return "uses a LoRA adapter"
@@ -4622,6 +4647,7 @@ class Service:
             self._restart_busy()
         out = models.save(p, settings)
         if running and "ablate" in settings:   # (refusal ablation's default: live - no restart, the engine has it)
+            self.ablate_default_override = None  # (Models save clears any live sidebar override)
             self.sampling_defaults = {k: v for k, v in self.sampling_defaults.items() if k != "ablate"}
             if models.ablate_default(new):
                 self.sampling_defaults["ablate"] = True
@@ -6477,7 +6503,8 @@ class Service:
 
     def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """run()'s answer, every event of it."""
-        req_lora = (sampling or {}).get("lora")    # explicit request value, before config/shared defaults are merged
+        req_ablate = (sampling or {}).get("ablate")  # explicit request value, before config/shared defaults are merged
+        req_lora = (sampling or {}).get("lora")
         req_cvec = (sampling or {}).get("cvec")
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
@@ -6514,6 +6541,21 @@ class Service:
                 sampling["cvec"] = True
         else:
             sampling.pop("cvec", None)
+        # Refusal ablation (--ablate): explicit request > live sidebar default > shared/config > engine default.
+        # Only emitted when the engine loaded a direction (INFO ablate=1); double-off stays byte-identical to upstream.
+        if (getattr(self.engine, "info", None) or {}).get("ablate") == 1:
+            if isinstance(req_ablate, bool):
+                sampling["ablate"] = req_ablate
+            elif self.ablate_default_override is not None:
+                sampling["ablate"] = bool(self.ablate_default_override)
+            elif isinstance(self.shared.get("ablate"), bool):
+                sampling["ablate"] = bool(self.shared["ablate"])
+            elif isinstance((self.sampling_defaults or {}).get("ablate"), bool):
+                sampling["ablate"] = bool(self.sampling_defaults["ablate"])
+            else:
+                sampling.pop("ablate", None)
+        else:
+            sampling.pop("ablate", None)
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
@@ -8725,8 +8767,8 @@ def make_handler(svc: Service):
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
-                                 # refusal ablation: the Chat's switch shows only with a direction loaded; its
-                                 # starting position the model's default (the Models page's)
+                                 # refusal ablation: the sidebar's live `ablate default` and the Chat's switch show
+                                 # only with a direction loaded; effective default = live > shared/config > engine
                                  "ablate": svc.ablate_state(),
                                  "lora": svc.lora_state(),
                                  "cvec": svc.cvec_state(),
@@ -8898,6 +8940,20 @@ def make_handler(svc: Service):
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
                     self._json(200, out)
+                    return
+                if path == "/api/ablate-default":
+                    body = self._body()
+                    if not self._own_page("the ablate default can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        if not isinstance(req, dict) or not isinstance(req.get("default"), bool):
+                            raise ValueError('send {"default": true} or {"default": false}')
+                        out = svc.set_ablate_default(req["default"])
+                    except (TypeError, ValueError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, {"ablate": out})
                     return
                 if path == "/api/lora-default":
                     body = self._body()
@@ -9086,8 +9142,8 @@ def make_handler(svc: Service):
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
                 props["build_info"] = "Strata " + str(version)
-            # Maya's refusal ablation: whether the engine has a direction loaded (the Chat's switch shows only then),
-            # and the model's default for requests that leave `ablate` out (the Models page's)
+            # Maya's refusal ablation: whether a direction is loaded (sidebar/Chat switches show only then), and the
+            # effective default for requests that leave `ablate` out (sidebar live > shared/config > engine)
             props["ablate"] = svc.ablate_state()
             props["lora"] = svc.lora_state()
             props["cvec"] = svc.cvec_state()

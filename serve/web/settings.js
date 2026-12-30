@@ -233,8 +233,9 @@ function ChatDefaults() {
     </div>
     <${ThinkBudget}/>
     ${(S.health.ablate || {}).available && html`<${Row} label="Refusal ablation (this chat)"
-        sub="Projects the model's refusal direction out of its answers. Off by default; the model's own default is on the Models page.">
-      <${Switch} label="Refusal ablation (this chat)" on=${ablateOf() === true} onChange=${setAblate}/><//>`}
+        sub="Projects the model's refusal direction out of its answers. Follows the sidebar ablate default unless set for this chat.">
+      <${Switch} label="Refusal ablation (this chat)" on=${ablateOf() === null ? !!(S.health.ablate || {}).default : ablateOf() === true}
+        onChange=${setAblate}/><//>`}
     ${(S.health.lora || {}).available && html`<${Row} label="LoRA adapter (this chat)"
         sub="Applies the loaded LoRA GGUF adapter to this chat. Follows the sidebar lora default unless set for this chat.">
       <${Switch} label="LoRA adapter (this chat)" on=${loraOf() === true} onChange=${setLora}/><//>`}

@@ -341,12 +341,40 @@ function CvecDefault() {
   </button>`;
 }
 
+function AblateDefault() {
+  const a = S.health.ablate || {};
+  const [busy, setBusy] = useState(false);
+  if (!a.available) return null;
+  const on = !!a.default;
+  const toggle = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const out = await api("api/ablate-default", {method: "POST", body: {default: !on}});
+      S.health = {...S.health, ablate: out.ablate};
+      emit();
+    } catch (e) {
+      toast("warn", "ablate default not changed", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return html`<button type="button" class=${`ablate-default${on ? " is-on" : ""}`}
+    onClick=${toggle} disabled=${busy} aria-pressed=${String(on)}
+    title="Default for refusal-ablation requests that do not set ablate; requests with ablate keep their own value">
+    <span class="ablate-default__icon"><${Icon} name="sliders" sm/></span>
+    <span class="ablate-default__label">ablate default</span>
+    <span class="ablate-default__state num">${on ? "On" : "Off"}</span>
+  </button>`;
+}
+
 export function StatusCard() {
   const st = status(S.view === "monitor" || (S.view === "chat" && !!S.busy && S.busy.chat === S.current));
   // the model with its files when the setup wrote the config ("MiniMax M3.1 · Maya-XS": the server's model_label)
   const name = S.health.model_label || modelName(S.health.model);
   return html`<div class="side__foot">
     <${SavedLine}/>
+    <${AblateDefault}/>
     <${LoraDefault}/>
     <${CvecDefault}/>
     <div class="status-row">

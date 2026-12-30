@@ -28,14 +28,14 @@ export const thinkingOf = (c = S.current) => {
   if (f && !f.startsWith("|") && S.health.model && f !== modelId()) return P.thinking;
   return levelFor(c.thinking) || P.thinking;
 };
-// refusal ablation (the model's direction projected out, GEN ablate=1): the chat's own switch where the running model
-// has a direction loaded (/health's ablate.available), else the model's default (the Models page's); a chat's pick is
-// for the model it was made under (as its thinking level: it does not carry over to another model)
+// refusal ablation (the model's direction projected out, GEN ablate=1): only a chat's own explicit pick goes on the
+// wire (as lora/cvec), for the model it was made under.  When unset, the server's default chain (sidebar live
+// `ablate default` > Models/config > engine) decides; sending a default here would override an API client's explicit key.
 export const ablateOf = (c = S.current) => {
   const a = S.health.ablate || {};
   if (!a.available) return null;                 // (no direction: the request leaves `ablate` out)
   if (c && typeof c.ablate === "boolean" && c.ablateFor === modelId()) return c.ablate;
-  return !!a.default;
+  return null;                                   // (unset: leave `ablate` out so the server default chain applies)
 };
 export function setAblate(on) {
   const c = S.current;
