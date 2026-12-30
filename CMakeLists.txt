@@ -2024,9 +2024,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         target_link_libraries(maya-hy4 PRIVATE roc::hipblaslt)
       endif()
       target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/mm3
-                                                  third_party/ggml)
+                                                  third_party/ggml third_party/llama.cpp/vendor/hash/xxhash)
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads ${_hy4_sqlite_lib})
+      if(MSVC)
+        target_compile_options(maya-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+        target_compile_options(maya-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+        target_compile_options(maya-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+      endif()
 
       # Built-in CUDA VMM static VRAM pool (--vram-vmm-reserve-mb / MAYA_HY4_VMM_RESERVE_MB):
       # wrap cudaMalloc/cudaFree/cudaMemGetInfo at link time (UNIX CUDA only; MSVC has no --wrap).
