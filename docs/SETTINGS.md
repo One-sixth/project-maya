@@ -1898,6 +1898,14 @@ shared / config default > `--lora-default`; the Models page exposes the config's
 `base + ablate + cvec (reserved) + lora + swatail`, so ablate and LoRA may be on together and each state
 has its own KV/slots; with both off the identity is byte-identical to stock v1.2.43.
 
+The same live-default pattern covers the other two capability switches: the sidebar has
+`ablate default` (`POST /api/ablate-default`) on Hy4 and `cvec default` (`POST /api/cvec-default`)
+on core/qwen4moe families; all three follow explicit request > live override > shared/config
+default > engine default, and `/health` and `/props` report `{available, default, why}` for
+`ablate`, `lora` and `cvec`. Hy4 uses `--ablate` and never exposes the cvec UI switch
+(`cvec.available=false`); `--ablate-default off` is preserved. See
+[HY4_PRIVATE_FEATURES.md](HY4_PRIVATE_FEATURES.md) for the full switch map and contract.
+
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
 `--tp n` splits each expert's FFN between the group's GPUs, and a GGUF's experts split only in whole blocks of their
@@ -3290,6 +3298,11 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_DUMP` | off | debugging: each layer's sums |
 | `HY4_INJECT`, `HY4_INJECT_FROM`, `HY4_SAVE` | off | debugging: a layer's inputs taken from a reference dump to compare one layer at a time |
 | `HY4_VISION_FP16` | on on HIP `gfx906`/`gfx10`, else off | `1`: run `maya-hy4` vision tower GEMMs in IEEE FP16 (`CUDA_R_16F` with NaN-preserving `[-65504, 65504]` clamp and GPU-side BF16->FP16 stage conversion) where hardware BF16 BLAS is unavailable; `0`: keep BF16 (`CUDA_R_16BF`) |
+| `HY4_DFLY_GPU_EMB` | `-1` (auto) | `1`: keep a GPU copy of `token_embd.weight` for DFly2 drafting and graphs; `0`: use zero-copy mapped host memory instead, lowering the engine's `drafter` VRAM account |
+| `HY4_HS_HELPER_SCRATCH` | off | helper split: the peer allocates only routed-expert scratch so the difference returns to cold-expert VRAM slots |
+| `HY4_HS_PP_BIG` | off | lets the half-chunk ping-pong prompt path run when a half exceeds `HY4_ATTN_SUB`/`ta()` (active when `ta() > 2*W && T > ta()`) |
+| `MAYA_HY4_LATE_MB`, `MAYA_HY4_LATE_FILE` | unset | late-load file cache capacity and path |
+| `MAYA_HY4_TOKEN_ONLY_END` | off (server env) | `1` (allow-listed in `SERVER_ENV`): close the Responses reasoning segment only on the `think_end` token id, avoiding tokenizer alias `120030` vs literal think-tag collisions |
 
 ### Hy4-Flash: host-backed helper split (`HY4_SPLIT_HELPER` + `HY4_HS_HOST`)
 
@@ -3374,6 +3387,8 @@ another. An 80K-token conversation with spill: 1.58 GB, set aside in 1.1-1.8 s, 
 streaming the experts a start leaves in VRAM can differ by a few between starts (the VRAM it finds free), which moves
 the last bits of every answer, slots on or off: the test says so and claims the check within one process then.
 
+The log says what happened (`hy4 slots: saved / took back / wrote ...`, the server's `[maya] sessions: ...`).
+
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_HY4_SLOT_KEEP` | off | `1`: keep the conversation when another one takes the model, and across runs in the folder |
@@ -3401,8 +3416,6 @@ runtime `cudaMalloc`, so memory allocated inside CUDA libraries is unaffected.
 | `MAYA_HY4_VMM_RESERVE_MB` | off (0) | MiB each used GPU keeps free outside the pool; `0` or unset = off. `--vram-vmm-reserve-mb N` sets this variable |
 | `MAYA_HY4_VMM_LOG` | off | path for a pool log (`VMM pool:` arena creation / OOM and `STAT gpu ...` at process exit); stderr when unset |
 
-The log says what happened (`hy4 slots: saved / took back / wrote ...`, the server's `[maya] sessions: ...`).
-
 ### Cross-request KV prefix store (opt-in, default off)
 
 `MAYA_HY4_KV_STORE=1` turns on a cross-request SQLite prefix tree of 16K-aligned checkpoints (content-addressed XXH3 `.seg`/`.aux` shards + `index.db`, per-slot `BoundaryWriter`).  With the env off there is no allocation, no file, no row copy, and the engine's behavior is byte-identical.  The cache identity is `base + ablate + cvec + lora + swatail` in that fixed order; inactive features emit no bytes, so mainline `--ablate` composes with the store without changing the untagged identity.
@@ -3412,7 +3425,7 @@ The log says what happened (`hy4 slots: saved / took back / wrote ...`, the serv
 | `MAYA_HY4_KV_STORE` | off | `1`: enable the cross-request KV prefix tree |
 | `MAYA_HY4_KV_STORE_DIR` | `<pack>/kv-store` | cache root (`index.db`, `segments/`, `aux/`, `ckpt/`); a process-lifetime `<abs_root>.engine.lock` keeps one engine per root |
 | `MAYA_HY4_KV_NOLOCK` | off | nonzero: skip the advisory directory lock |
-| `MAYA_HY4_KV_STORE_GB` | 30 | disk cap in GB (SQLite `evict` is the sole authority; missing `index.db` expires the whole directory) |
+| `MAYA_HY4_KV_STORE_GB` | 0 (uncapped unless set) | disk cap in GB (SQLite `evict` is the sole authority; missing `index.db` expires the whole directory) |
 | `MAYA_HY4_KV_RAM_GB` | 0 | RAM read-cache for materialized segments in GB (`0`: off) |
 | `MAYA_HY4_KV_SEG_TOK` | 16384 | checkpoint/block alignment in tokens (must be a multiple of `ix_kpool`) |
 | `MAYA_HY4_KV_WRITE_THREADS` | 4 | parallel shard writes per save |
