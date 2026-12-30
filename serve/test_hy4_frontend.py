@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 from serve import server
 from serve.frontend import (AUTO, ChatTemplate, OutputParser, anthropic_to_messages, effort_kwargs, effort_level,
@@ -507,6 +509,83 @@ class Http(unittest.TestCase):
             with self.subTest(kw=kw):
                 out = tpl.render(ASK, **kw)
                 self.assertIn(MODE + want, out)
+
+
+class ThinkEndTokenOnly(unittest.TestCase):
+    """MAYA_HY4_TOKEN_ONLY_END: the end-of-thinking token id, not the alias tag's text, closes the reasoning."""
+
+    def test_server_env_allows_the_gate(self):
+        self.assertIn("MAYA_HY4_TOKEN_ONLY_END", server.SERVER_ENV)
+        with patch.dict(os.environ, {}, clear=False):
+            server.apply_server_env({"env": {"MAYA_HY4_TOKEN_ONLY_END": "1"}})
+            self.assertEqual(os.environ.get("MAYA_HY4_TOKEN_ONLY_END"), "1")
+
+    def test_off_keeps_the_text_boundary(self):
+        with patch.dict(os.environ, {"MAYA_HY4_TOKEN_ONLY_END": "0"}, clear=False):
+            svc, _, _ = service("Thought about </think> quoted." + CLOSE + "Final.")
+            got = answer(svc, {"messages": ASK})
+        self.assertEqual(got["reasoning"], "Thought about ")
+        self.assertIn(" quoted.", got["content"])
+
+    def test_on_keeps_literal_tag_in_reasoning(self):
+        script = "Explain <think> and </think> pairing." + CLOSE + "Final answer."
+        with patch.dict(os.environ, {"MAYA_HY4_TOKEN_ONLY_END": "1"}, clear=False):
+            svc, _, _ = service(script)
+            msgs, tools, kw = openai_to_messages({"messages": ASK})
+            ids, thinking, max_new = svc.prepare(msgs, tools, kw, 500)
+            sampling = {k: kw.get(k) for k in ("_prefill", "_blocked", "_think_resume")}
+            kinds, events = [], []
+            for kind, x in svc.run(ids, thinking, tools, max_new, sampling, threading.Event()):
+                kinds.append(kind)
+                if kind == "event":
+                    events.append(x)
+        self.assertEqual(set(kinds), {"event", "done"})
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"),
+                         "Explain <think> and </think> pairing.")
+        self.assertEqual("".join(e.text for e in events if e.kind == "content").strip(), "Final answer.")
+
+
+class HttpTokenOnlyEnd(unittest.TestCase):
+    """All three protocols agree when the token-level boundary is on."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.patcher = patch.dict(os.environ, {"MAYA_HY4_TOKEN_ONLY_END": "1"}, clear=False)
+        cls.patcher.start()
+        cls.svc, cls.eng, _ = service("Explain </think> pairing." + CLOSE + "Final answer.")
+        cls.httpd = server.serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.patcher.stop()
+
+    def call(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, json.loads(r.read().decode())
+
+    def test_three_protocols(self):
+        code, chat = self.call("/v1/chat/completions", {"messages": ASK})
+        self.assertEqual(code, 200)
+        msg = chat["choices"][0]["message"]
+        self.assertEqual(msg.get("reasoning_content"), "Explain </think> pairing.")
+        self.assertEqual(msg["content"], "Final answer.")
+        code, resp = self.call("/v1/responses", {"model": "hy4-flash", "input": "Hi"})
+        self.assertEqual(code, 200)
+        kinds = [o["type"] for o in resp["output"]]
+        self.assertEqual(kinds, ["reasoning", "message"])
+        self.assertEqual(resp["output"][0]["content"][0]["text"], "Explain </think> pairing.")
+        self.assertEqual(resp["output"][1]["content"][0]["text"], "Final answer.")
+        code, msg_api = self.call("/v1/messages", {"model": "hy4-flash", "max_tokens": 200,
+                                                   "messages": ASK,
+                                                   "thinking": {"type": "enabled", "budget_tokens": 1024}})
+        self.assertEqual(code, 200)
+        self.assertEqual(msg_api["content"][0]["thinking"], "Explain </think> pairing.")
+        self.assertEqual(msg_api["content"][1]["text"], "Final answer.")
 
 
 if __name__ == "__main__":

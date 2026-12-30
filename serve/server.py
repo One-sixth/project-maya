@@ -6468,6 +6468,9 @@ class Service:
         if (getattr(self.template, "deepseek", False) or getattr(self.template, "nemochonk", False)) and \
                 self.think_end_id is not None:
             answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
+        if getattr(self.template, "hy4", False) and \
+                os.environ.get("MAYA_HY4_TOKEN_ONLY_END") == "1" and self.think_end_id is not None:
+            answer = reclose_as_reasoning(answer, limit=0)   # consume THINK_CLOSED, hold no answer text
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)
         return answer
@@ -6523,8 +6526,11 @@ class Service:
                 thinking if in_thinking is None else thinking and in_thinking)
             return OutputParser(thinking=t_init, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=(getattr(self.template, "deepseek", False) or
-                                                nemochonk) and self.think_end_id is not None,
+                                token_only_end=((getattr(self.template, "deepseek", False) or
+                                                 nemochonk or
+                                                 (getattr(self.template, "hy4", False) and
+                                                  os.environ.get("MAYA_HY4_TOKEN_ONLY_END") == "1"))
+                                                and self.think_end_id is not None),
                                 quoted_think_end=(getattr(self.template, "glm_effort", False)
                                                   or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
@@ -9557,7 +9563,7 @@ SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MA
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_ROLE_STOP", "MAYA_LOOP_GUARD",
               "MAYA_LOOP_P_MAX", "MAYA_QUEUE_PING_S",
               "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE",
-              "MAYA_REUSE_CHECK") + RESPONSE_ENV_KEYS + \
+              "MAYA_REUSE_CHECK", "MAYA_HY4_TOKEN_ONLY_END") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
