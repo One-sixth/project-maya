@@ -298,6 +298,12 @@ function LoraDefault() {
     try {
       const out = await api("api/lora-default", {method: "POST", body: {default: !on}});
       S.health = {...S.health, lora: out.lora};
+      if (on) S.health = {...S.health, ablate: {...(S.health.ablate || {}), default: false}};
+      else {
+        // Turning LoRA off restores the prior ablate default on the server: refresh both states.
+        const h = await api("health");
+        if (h && h.ablate) S.health = {...S.health, ablate: h.ablate};
+      }
       emit();
     } catch (e) {
       toast("warn", "lora default not changed", e.message);
@@ -346,8 +352,10 @@ function AblateDefault() {
   const [busy, setBusy] = useState(false);
   if (!a.available) return null;
   const on = !!a.default;
+  const loraOn = !!((S.health.lora || {}).default);
+  const blocked = loraOn && !on;
   const toggle = async () => {
-    if (busy) return;
+    if (busy || blocked) return;
     setBusy(true);
     try {
       const out = await api("api/ablate-default", {method: "POST", body: {default: !on}});
@@ -360,8 +368,9 @@ function AblateDefault() {
     }
   };
   return html`<button type="button" class=${`ablate-default${on ? " is-on" : ""}`}
-    onClick=${toggle} disabled=${busy} aria-pressed=${String(on)}
-    title="Default for refusal-ablation requests that do not set ablate; requests with ablate keep their own value">
+    onClick=${toggle} disabled=${busy || blocked} aria-pressed=${String(on)}
+    title=${blocked ? "Mutually exclusive with LoRA: turn off lora default first"
+      : "Default for refusal-ablation requests that do not set ablate; requests with ablate keep their own value"}>
     <span class="ablate-default__icon"><${Icon} name="sliders" sm/></span>
     <span class="ablate-default__label">ablate default</span>
     <span class="ablate-default__state num">${on ? "On" : "Off"}</span>

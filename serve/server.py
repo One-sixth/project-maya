@@ -3830,6 +3830,7 @@ class Service:
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.ablate_default_override = None           # live sidebar ablate toggle: bool, or None (startup/config default)
+        self._ablate_default_before_lora = None        # remembered live ablate override while LoRA default is on
         self.lora_default_override = None             # live sidebar LoRA toggle: bool, or None (startup/config default)
         self.cvec_default_override = None             # live sidebar cvec toggle: bool, or None (startup/config default)
         self.fifo = FairLock()
@@ -3978,9 +3979,12 @@ class Service:
             d = (self.sampling_defaults or {}).get("ablate")
         if d is None:
             d = (getattr(self.engine, "info", None) or {}).get("ablate_default", 0) == 1
-        return {"available": loaded, "default": bool(loaded and d),
-                "why": "" if loaded else
-                (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
+        eff = bool(loaded and d)
+        why = "" if loaded else (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")
+        if eff and self.lora_state()["default"]:
+            eff = False
+            why = "disabled while the LoRA default is on"
+        return {"available": loaded, "default": eff, "why": why}
 
     def set_ablate_default(self, on: bool) -> dict:
         """The sidebar's live ablate default (no restart; an explicit request `ablate` always wins)."""
@@ -3988,6 +3992,10 @@ class Service:
             raise ValueError("ablate default: true or false")
         if (getattr(self.engine, "info", None) or {}).get("ablate") != 1:
             raise ValueError("ablate: this model has no refusal direction loaded (--ablate FILE)")
+        if on and self.lora_state()["default"]:
+            raise ValueError("ablate: turn off the LoRA default before enabling ablate")
+        if not on and hasattr(self, "_ablate_default_before_lora"):
+            del self._ablate_default_before_lora      # an explicit off while LoRA is on is not restored
         self.ablate_default_override = bool(on)
         print(f"[maya] ablate default: {'on' if on else 'off'}", flush=True)
         return self.ablate_state()
@@ -4017,7 +4025,17 @@ class Service:
             raise ValueError("lora default: true or false")
         if not self.lora_loaded():
             raise ValueError("lora: this model has no LoRA adapter loaded (--lora FILE)")
+        was_on = bool(self.lora_default_override)
         self.lora_default_override = bool(on)
+        if on:
+            # LoRA and ablate are mutually exclusive: LoRA takes priority. Remember the prior live
+            # ablate override once (None: fall back to config/default) so turning LoRA off restores it.
+            if not was_on:
+                self._ablate_default_before_lora = self.ablate_default_override
+            self.ablate_default_override = False
+        elif hasattr(self, "_ablate_default_before_lora"):
+            self.ablate_default_override = self._ablate_default_before_lora
+            self._ablate_default_before_lora = None
         print(f"[maya] lora default: {'on' if on else 'off'}", flush=True)
         return self.lora_state()
 
@@ -4082,6 +4100,8 @@ class Service:
             raise ValueError("lora: true or false")
         if lora is True and not self.lora_loaded():
             raise ValueError("lora: this model has no LoRA adapter loaded (--lora FILE)")
+        if ablate is True and lora is True:
+            raise ValueError("ablate: cannot be used together with lora=true")
         cvec = req.get("cvec")
         if cvec is not None and not isinstance(cvec, bool):
             raise ValueError("cvec: true or false")
@@ -4296,6 +4316,9 @@ class Service:
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.lora_default_override = None           # engine restart: back to --lora-default/config default
+            if hasattr(self, "_ablate_default_before_lora"):
+                self.ablate_default_override = self._ablate_default_before_lora
+                self._ablate_default_before_lora = None
             self.unloaded = False
             with self.status_lock:
                 self.last_request_at = time.time()
@@ -4422,6 +4445,9 @@ class Service:
                 self.engine.set_context(n)
                 self.engine.restart()
                 self.lora_default_override = None
+                if hasattr(self, "_ablate_default_before_lora"):
+                    self.ablate_default_override = self._ablate_default_before_lora
+                    self._ablate_default_before_lora = None
         else:                                            # the mock engine: nothing to start
             time.sleep(float(os.environ.get("MAYA_MOCK_RELOAD_S", "2")))
             self.engine.max_context = n
@@ -4648,11 +4674,15 @@ class Service:
         out = models.save(p, settings)
         if running and "ablate" in settings:   # (refusal ablation's default: live - no restart, the engine has it)
             self.ablate_default_override = None  # (Models save clears any live sidebar override)
+            self._ablate_default_before_lora = None
             self.sampling_defaults = {k: v for k, v in self.sampling_defaults.items() if k != "ablate"}
             if models.ablate_default(new):
                 self.sampling_defaults["ablate"] = True
         if running and "lora" in settings:     # (LoRA default saved on Models: clears any live sidebar override)
             self.lora_default_override = None
+            if hasattr(self, "_ablate_default_before_lora"):
+                self.ablate_default_override = self._ablate_default_before_lora
+                del self._ablate_default_before_lora
             self.sampling_defaults = {k: v for k, v in self.sampling_defaults.items() if k != "lora"}
             if models.lora_default(new):
                 self.sampling_defaults["lora"] = True
@@ -6556,6 +6586,9 @@ class Service:
                 sampling.pop("ablate", None)
         else:
             sampling.pop("ablate", None)
+        # LoRA and ablate are mutually exclusive: the effective LoRA switch suppresses ablate.
+        if sampling.get("lora") is True:
+            sampling["ablate"] = False
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)

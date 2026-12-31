@@ -35,6 +35,7 @@
 #include "hy4_dfly_graph.hpp"
 #include "hy4_tp_ffn0.hpp"
 #include "hy4_pack.hpp"
+#include "hy4_picture_pos.hpp"
 #include "hy4_plan.hpp"
 #include "hy4_kv_quant.hpp"   // KvFmt / kv_row_bytes / fmt_name: the cache row format framework
 #include "hy4_kv_slot_host.hpp"
@@ -45,6 +46,8 @@
 #include "hy4_snap.hpp"
 #include "hy4_spill.hpp"
 #include "hy4_lora.hpp"
+#include "hy4_ablate.hpp"
+#include "../../include/maya/artifact/dequant.hpp"
 #include "../ds4/ds4_iq.cuh"
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
@@ -578,6 +581,9 @@ struct Gpu {
     int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
     // attention
     float* ws = nullptr;
+    int* rp0 = nullptr;         // (a conversation with pictures: the rows' M-RoPE positions [6] beside pos ...
+    int* rp1 = nullptr;         // ... - a separate buffer for the draft block (window=false), off the worker's rp0)
+    const int* rp = nullptr;    //  ... - null in every other one: hy4_picture_pos.hpp, rp_up)
     int *pos = nullptr, *lo = nullptr, *nk = nullptr, *keys = nullptr, *knk = nullptr;
     // the indexer
     float *iq = nullptr, *ik = nullptr, *ivt = nullptr, *wt = nullptr, *score = nullptr;
@@ -611,6 +617,7 @@ struct Gpu {
     bool s2_forked = false, s5_forked = false;
     std::map<uint64_t, cudaGraphExec_t> tp_graphs;
     float* abl_r = nullptr;   // (--ablate) unit direction [n_embd] on this GPU (null when no direction is loaded)
+    float* abl_c = nullptr;   // (--ablate per-layer, norm_preserve) input-channel c_j table on this GPU
     float* lora = nullptr;    // (--lora) packed LoRA adapter a/b table on this GPU (null unless --lora)
     // (a tensor-parallel member's prefetches - Impl::pf_queue: their stream, the event each waits for, their sink)
     cudaStream_t s5 = nullptr;
@@ -828,7 +835,9 @@ struct Model::Impl {
         int T = 0, want = 0, p_bkt = 0;
         bool abl = false, lora_on = false, ix_all = false, greedy_top = false, is_batch = false;
         uint64_t bkey = 0;
+        bool pics = false;   // (rp_on: the rotations read gp.rp)
         bool operator<(const HsGraphKey& o) const {
+            if (pics != o.pics) return pics < o.pics;
             if (T != o.T) return T < o.T;
             if (want != o.want) return want < o.want;
             if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
@@ -1555,6 +1564,42 @@ struct Model::Impl {
     long long vis_lent_n = 0, vis_own_n = 0;   // (pictures read in the scratch / in an allocation of their own)
     int vis_tok = -1, vis_tok_map = -1;  // (the image token's n-gram map entry before the tower took it)
     std::vector<Model::Image> imgs;      // the request's pictures (their positions' rows)
+    // The rows' M-RoPE positions (hy4_picture_pos.hpp) beside h_pos: only a conversation with pictures has them - gp.rp is
+    // null in every other, whose rotations read pos as before.  HY4_PICTURE_POS=0: a picture's tokens numbered as text.
+    int* h_rp = nullptr;                 // pinned [Tc + W][6]: a window's, then the drafter's block's
+    int rp_T = 0;                        // (the window's rows in it)
+    const std::vector<Model::Image>& imgs_of(int t) const {   // (a batched window's row: its own conversation's)
+        if (batch_n == 0 || batch_slots[t].seq == cur_) return imgs;
+        return sessions_[(size_t) batch_slots[t].seq].imgs;
+    }
+    bool rp_on() const {
+        static const bool env = !(std::getenv("HY4_PICTURE_POS") && std::atoi(std::getenv("HY4_PICTURE_POS")) == 0);
+        if (!env) return false;
+        if (t_sp_stage) return !sp_view[(size_t) t_sp_view].s.imgs.empty();
+        for (int t = 0; t < std::max(1, batch_n); ++t)
+            if (!imgs_of(t).empty()) return true;
+        return false;
+    }
+    void rp_fill(const int* hp, int T, bool window = true) {
+        if (window) rp_T = T;
+        if (!rp_on()) return;
+        int* r = (t_sp_stage ? sp_view[(size_t) t_sp_view].rp : h_rp) + (window ? 0 : (size_t) 6 * Tc);
+        const auto& view_imgs = t_sp_stage ? sp_view[(size_t) t_sp_view].s.imgs : imgs;
+        for (int t = 0; t < T; ++t, r += 6) {
+            const auto& im = t_sp_stage ? view_imgs : (window && batch_n > 0 ? imgs_of(t) : imgs);
+            picture_pos(im, hp[t], r);
+            picture_pos(im, hp[t] / g.ix_kpool * g.ix_kpool, r + 3);
+        }
+    }
+    // (the rows off .. off + T - 1 of what rp_fill made, to the GPU that takes their positions; none: gp.rp null)
+    bool rp_up(Gpu& gp, int T, cudaStream_t s, int off = 0, bool window = true) {
+        int* dst = window ? gp.rp0 : gp.rp1;
+        gp.rp = nullptr;
+        if (!rp_on()) return true;
+        gp.rp = dst;
+        const int* r = (t_sp_stage ? sp_view[(size_t) t_sp_view].rp : h_rp) + (size_t) 6 * ((window ? 0 : Tc) + off);
+        return cudaMemcpyAsync(dst, r, sizeof(int) * 6 * (size_t) T, cudaMemcpyHostToDevice, s) == cudaSuccess;
+    }
     // the embeddings of positions p0 .. p0 + T - 1 that are a picture's image tokens: its rows (dst [T][E])
     void image_rows(int64_t p0, int T, float* dst) const {
         const int E = g.n_embd;
@@ -1569,13 +1614,16 @@ struct Model::Impl {
     Stats st;
 
     // Refusal ablation (--ablate FILE): unit direction [n_embd], scale, per-conversation on/off state.
-    std::vector<float> abl_dir;
+    std::vector<float> abl_dir;       // [E] legacy, or [n_layer*E] for the per-layer format
+    std::vector<float> abl_scales;    // [n_layer] effective per-layer scale (per-layer format only)
+    hy4::ablate::PerLayer abl_pl;
+    bool abl_per_layer = false;
     float abl_scale = 0.0f;
     std::vector<uint8_t> abl_on;
     bool abl_suppress = false;   // true during warmup / calibration so capture and projection stay quiet
     bool ablate_loaded() const { return !abl_on.empty(); }
     bool ablating() const {
-        if (abl_suppress || abl_on.empty()) return false;
+        if (abl_suppress || abl_on.empty() || lora_on_cur()) return false;
         const int sq = batch_n > 0 ? batch_slots[0].seq : cur_;
         return (sq >= 0 && sq < (int) abl_on.size()) ? (abl_on[(size_t) sq] != 0) : (abl_on[0] != 0);
     }
@@ -1594,7 +1642,7 @@ struct Model::Impl {
         const int sq = batch_n > 0 ? batch_slots[0].seq : cur_;
         return (sq >= 0 && sq < (int) lora_on_.size()) ? (lora_on_[(size_t) sq] != 0) : (lora_on_[0] != 0);
     }
-    // Rank-1 LoRA add on one of the three writer outputs (x: writer input, y: writer output, called before
+    // Rank 1..64 LoRA add on one of the three writer outputs (x: writer input, y: writer output, called before
     // hc_post_norm so hc_post_norm sees the adapted output).  No-op when off / absent / scale == 0.
     void lora_add(int il, hy4::LoraWriter w, const float* x, float* y, int T, Gpu& gp) {
         if (!lora.loaded || lora_suppress || il < 0 || il >= 128 || T <= 0 || !x || !y || !gp.lora) return;
@@ -1604,8 +1652,96 @@ struct Model::Impl {
         const int idx = lora_idx_[il][wi];
         if (idx < 0 || idx >= (int) lora_slots_.size()) return;
         const hy4::LoraSlot& s = lora_slots_[(size_t) idx];
-        k::lora_add(y, x, gp.lora + s.off_a, gp.lora + s.off_b, T, (int) s.K, (int) s.E, lora.scale, gp.s);
+        if (s.R == 1) k::lora_add(y, x, gp.lora + s.off_a, gp.lora + s.off_b, T, (int) s.K, (int) s.E, lora.scale, gp.s);
+        else k::lora_add_r(y, x, gp.lora + s.off_a, gp.lora + s.off_b, T, (int) s.K, (int) s.E, s.R, lora.scale, gp.s);
     }
+    // Norm-preserving abliteration: per-(layer, writer) input-channel scale c_j = n_j / ||W'[:,j]||.
+    struct AblColEntry { int layer = 0, writer = 0, K = 0; size_t off = 0; };
+    std::vector<float> abl_c;
+    std::vector<AblColEntry> abl_c_idx;
+
+    bool build_abl_colnorm(std::string& err) {
+        abl_c.clear(); abl_c_idx.clear();
+        if (!abl_per_layer || !abl_pl.norm_preserve) return true;
+        const int E = g.n_embd;
+        static const char* wnames[3] = {"attn_output", "ffn_down_shexp", "ffn_routed_up"};
+        std::vector<float> n2, pj, buf(256);
+        for (int il = 0; il < g.n_layer; ++il) {
+            const float alpha = abl_scales[(size_t) il];
+            if (alpha <= 0.0f) continue;
+            const float* r = abl_pl.dir.data() + (size_t) il * (size_t) E;
+            for (int wi = 0; wi < 3; ++wi) {
+                const std::string tname = "blk." + std::to_string(il) + "." + wnames[wi] + ".weight";
+                const Tensor* t = pk.get(tname);
+                if (!t) continue;
+                const int K = (int) t->n(0);
+                if (K <= 0 || (int) t->n(1) != E) {
+                    err = "hy4 ablate: unexpected shape for " + tname; return false;
+                }
+                const int tp = type_id(t->type);
+                const size_t ld = row_bytes(tp, K);
+                if (!ld || (size_t) t->n(1) * ld != t->bytes) {
+                    err = "hy4 ablate: unsupported weight format " + t->type + " in " + tname; return false;
+                }
+                int blk = 0, blk_bytes = 0;   // 0: whole row via dequantize_*
+                if (tp == 12) { blk = 256; blk_bytes = 144; }       // Q4_K
+                else if (tp == 23) { blk = 256; blk_bytes = 136; }  // IQ4_XS (256 values / 136 bytes)
+                else if (tp == 8) { blk = 32; blk_bytes = 34; }     // Q8_0
+                else if (tp != 30 && tp != kF32) {
+                    err = "hy4 ablate: unsupported weight format " + t->type + " in " + tname; return false;
+                }
+                if (blk && K % blk) { err = "hy4 ablate: bad K for " + tname; return false; }
+                const uint8_t* raw = pk.data(*t);
+                n2.assign((size_t) K, 0.0f);
+                pj.assign((size_t) K, 0.0f);
+                buf.resize((size_t) K);   // whole row of K outputs (blk is only the dequantization block size)
+                for (int e = 0; e < E; ++e) {
+                    const uint8_t* row = raw + (size_t) e * ld;
+                    if (blk == 0) {
+                        if (tp == 30) maya::dequantize_bf16(row, buf.data(), K);
+                        else maya::dequantize_f32(row, buf.data(), K);
+                    } else {
+                        for (int b = 0; b < K / blk; ++b) {
+                            const uint8_t* bp = row + (size_t) b * blk_bytes;
+                            float* out = buf.data() + (size_t) b * blk;
+                            if (tp == 12) maya::dequantize_q4_K(bp, out);
+                            else if (tp == 23) maya::dequantize_iq4_xs(bp, out);
+                            else maya::dequantize_q8_0(bp, out);
+                        }
+                    }
+                    const float re = r[e];
+                    for (int j = 0; j < K; ++j) {
+                        const float w = buf[(size_t) j];
+                        n2[(size_t) j] += w * w;
+                        pj[(size_t) j] += re * w;
+                    }
+                }
+                const float k2 = 2.0f * alpha - alpha * alpha;
+                abl_c_idx.push_back({il, wi, K, abl_c.size()});
+                abl_c.reserve(abl_c.size() + (size_t) K);
+                for (int j = 0; j < K; ++j) {
+                    float v = n2[(size_t) j] - k2 * pj[(size_t) j] * pj[(size_t) j];
+                    if (v < 0.0f) v = 0.0f;
+                    float c = std::sqrt(n2[(size_t) j]) / (std::sqrt(v) + 1e-8f);
+                    if (!std::isfinite(c)) c = 1.0f;
+                    abl_c.push_back(c);
+                }
+            }
+        }
+        return true;
+    }
+    bool abl_col_norm_active() const {
+        return abl_per_layer && abl_pl.norm_preserve != 0 && !abl_c.empty() && ablating();
+    }
+    void abl_scale_writer(Gpu& gp, int il, int wi, float* x, int T, int K) {
+        if (!abl_col_norm_active() || x == nullptr || !gp.abl_c || T <= 0 || K <= 0) return;
+        for (const auto& e : abl_c_idx)
+            if (e.layer == il && e.writer == wi && e.K == K) {
+                k::scale_in_cols(x, gp.abl_c + e.off, K, K, T, gp.s);
+                return;
+            }
+    }
+
     // Applies optional LoRA writer add, then post-norm + optional refusal ablation (or MAYA_ABLATE_CAPTURE
     // read-out) + hc_post.  lora_x/lora_layer are the writer's input and layer for the LoRA funnel.
     // When !ablating(), executes the exact original fused hc_post_norm_part / hc_post_norm path (zero overhead, bit-exact).
@@ -1626,11 +1762,33 @@ struct Model::Impl {
             }
             return;
         }
+        // The per-layer format projects the raw GEMM write before post-norm (strict equivalence with
+        // the author's rank-1 weight orthogonalization); the legacy format keeps its original order.
+        const bool pre = abl_per_layer && abl_pl.pre_norm != 0;
+        if (pre) {
+            if (maya::ablcap::on()) {
+                if (tpm <= 0) maya::ablcap::put(y, T, E, s);
+            } else if (gp.abl_r != nullptr) {
+                const int il = lora_layer >= 0 ? lora_layer : 0;
+                if (il >= 0 && il < abl_pl.n_layer) {
+                    const float sc = abl_scales[(size_t) il];
+                    if (sc > 0.0f) k::project_out(y, gp.abl_r + (size_t) il * E, sc, E, T, s);
+                }
+            }
+        }
         k::rmsnorm(y, (size_t) E, T, E, post_w, g.eps, y, (size_t) E, s);
-        if (maya::ablcap::on()) {
-            if (tpm <= 0) maya::ablcap::put(y, T, E, s);
-        } else if (gp.abl_r != nullptr) {
-            k::project_out(y, gp.abl_r, abl_scale, E, T, s);
+        if (!pre) {
+            if (maya::ablcap::on()) {
+                if (tpm <= 0) maya::ablcap::put(y, T, E, s);
+            } else if (gp.abl_r != nullptr) {
+                if (abl_per_layer) {
+                    const int il = lora_layer >= 0 ? lora_layer : 0;
+                    if (il >= 0 && il < abl_pl.n_layer) {
+                        const float sc = abl_scales[(size_t) il];
+                        if (sc > 0.0f) k::project_out(y, gp.abl_r + (size_t) il * E, sc, E, T, s);
+                    }
+                } else k::project_out(y, gp.abl_r, abl_scale, E, T, s);
+            }
         }
         if (dump_out != nullptr)
             cudaMemcpyAsync(dump_out, y, sizeof(float) * (size_t) T * (size_t) E, cudaMemcpyDeviceToDevice, s);
@@ -1648,8 +1806,8 @@ struct Model::Impl {
         if (abl_on.size() < (size_t) n_seq_) abl_on.assign((size_t) n_seq_, 0);
         if (lora_on_.size() < (size_t) n_seq_) lora_on_.assign((size_t) n_seq_, 0);
         if (lora_tag_.size() < (size_t) n_seq_) lora_tag_.assign((size_t) n_seq_, std::string());
-        const bool eff_a = ablated && ablate_loaded();
         const bool eff_l = lora_on && lora.loaded;
+        const bool eff_a = ablated && !eff_l && ablate_loaded();
         const std::string ntag_l = eff_l ? lora.tag : std::string();
         const bool changed = abl_on[(size_t) slot] != (eff_a ? 1 : 0) ||
                              lora_on_[(size_t) slot] != (eff_l ? 1 : 0) || lora_tag_[(size_t) slot] != ntag_l;
@@ -1917,6 +2075,7 @@ struct Model::Impl {
         // boundary or prompt boundary - the same (hash,N) a disk restore will
         // query.  Using I.end/I.tokens here would key a different position.
         if (!toks || pos <= 0 || pos > end) return;
+        if (!imgs.empty()) return;   // picture spans are not serialized in a slot/SWA snapshot
         const int64_t R = ring, lo = std::max<int64_t>(ring_lo, pos - R);
         const int64_t back = std::max<int64_t>(g.n_swa, g.ix_kpool) - 1;
         const int tok = swa_snap_tok();
@@ -1967,6 +2126,7 @@ struct Model::Impl {
                            const std::vector<std::pair<int64_t, uint64_t>>& pics,
                            const std::string& ctrl_tag) {
         if (!swa_snap_ready() || !ids || N <= 0 || n_ids < (size_t) N) return false;
+        if (!imgs.empty()) return false;   // a picture conversation cannot resume without its spans
         const uint64_t h = hy4::snap_hash(ids, N);
         const std::string ctag = ctrl_tag;
         const int64_t back = std::max<int64_t>(g.n_swa, g.ix_kpool) - 1;
@@ -2444,6 +2604,7 @@ struct Model::Impl {
         if (h_samp) cudaFreeHost(h_samp);
         if (h_topk) cudaFreeHost(h_topk);
         if (eg_dump) std::fclose(eg_dump);
+        if (h_rp) cudaFreeHost(h_rp);
         if (h_emb) cudaFreeHost(h_emb);
         if (df.h_emb) cudaFreeHost(df.h_emb);
         if (df.h_kv) cudaFreeHost(df.h_kv);
@@ -6616,7 +6777,7 @@ struct Model::Impl {
                take(gp.grp_start, 16 * W + 2) && take(gp.grp_ent, 16 * W) &&
                take(gp.n_groups, 1) &&
                take(gp.ws, k::attn_ws_floats(kSub, (int) H, g.kv_lora, (int) maxk)) &&
-               take(gp.pos, 3 * Tp) && take(gp.keys, As * maxk) && take(gp.knk, As) &&
+               take(gp.pos, 3 * Tp) && (!o.vision || (take(gp.rp0, 6 * Tp) && take(gp.rp1, 6 * W))) && take(gp.keys, As * maxk) && take(gp.knk, As) &&
                take(gp.iq, As * g.ix_heads * g.ix_dim) && take(gp.ik, As * g.ix_dim) &&
                take(gp.ivt, As * 2 * g.ix_dim) && take(gp.wt, As * g.ix_heads) &&
                take(gp.score, (size_t) kSub * npool) && take(gp.eg_rows, As * egc * eg_elem_bytes()) &&
@@ -6695,6 +6856,10 @@ struct Model::Impl {
         if (!abl_dir.empty()) {
             if (!gp.alloc(gp.abl_r, abl_dir.size(), err)) return false;
             CK(cudaMemcpy(gp.abl_r, abl_dir.data(), abl_dir.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        if (!only_bytes && !abl_c.empty() && !gp.abl_c) {
+            if (!gp.alloc(gp.abl_c, abl_c.size(), err)) return false;
+            CK(cudaMemcpy(gp.abl_c, abl_c.data(), abl_c.size() * sizeof(float), cudaMemcpyHostToDevice));
         }
         if (!only_bytes && lora.loaded && !lora_host_.empty() && !gp.lora) {
             if (!gp.alloc(gp.lora, lora_host_.size(), err)) return false;
@@ -6825,23 +6990,42 @@ struct Model::Impl {
         ix_f16_ = false;
         if (const char* fe = std::getenv("HY4_IX_F16")) ix_f16_ = std::atoi(fe) != 0;
         if (!o.ablate.empty()) {
-            float sc = o.ablate_scale;
-            std::string what;
-            if (!mm3::ablate::load(o.ablate, o.ablate_layer, g.n_embd, sc, abl_dir, what, err, "maya-hy4"))
-                return false;
-            abl_scale = sc;
-            abl_on.assign((size_t) n_seq_, o.ablate_default ? 1 : 0);
-            info.push_back("INFO " + what);
+            if (hy4::ablate::is_per_layer(o.ablate)) {
+                if (o.ablate_layer != 0) {
+                    err = "--ablate-layer is not supported with per-layer ablation files"; return false;
+                }
+                std::string aerr;
+                if (!hy4::ablate::load(o.ablate, g.n_layer, g.n_embd, o.ablate_scale, abl_pl, aerr)) {
+                    err = aerr; return false;
+                }
+                abl_per_layer = true;
+                abl_dir = abl_pl.dir;
+                abl_scale = abl_pl.strength;
+                abl_scales.resize((size_t) g.n_layer);
+                for (int l = 0; l < g.n_layer; ++l)
+                    abl_scales[(size_t) l] = abl_pl.strength * abl_pl.alpha[(size_t) l];
+                abl_on.assign((size_t) n_seq_, o.ablate_default ? 1 : 0);
+                info.push_back("INFO " + abl_pl.what);
+            } else {
+                float sc = o.ablate_scale;
+                std::string what;
+                if (!mm3::ablate::load(o.ablate, o.ablate_layer, g.n_embd, sc, abl_dir, what, err, "maya-hy4"))
+                    return false;
+                abl_scale = sc;
+                abl_on.assign((size_t) n_seq_, o.ablate_default ? 1 : 0);
+                info.push_back("INFO " + what);
+            }
         }
         if (!o.lora_file.empty()) {
             if (o.tp > 1) { err = "--lora is not supported with --tp>1 (the writer a/b dims are full-width)"; return false; }
             std::string lerr;
-            if (!lora.load(o.lora_file, o.lora_scale, lerr, (uint64_t) g.n_embd, true)) {
+            if (!lora.load(o.lora_file, o.lora_scale, lerr, (uint64_t) g.n_embd, true, g.n_layer)) {
                 err = lerr; return false;
             }
             if (!lora.notes.empty()) info.push_back("NOTE lora: " + lora.notes);
-            info.push_back("NOTE lora: " + o.lora_file + " loaded (" + lora.digest + ", pairs " +
-                           std::to_string(lora.entries.size()) + ", scale " + std::to_string(lora.scale) + ")");
+            info.push_back("NOTE lora: " + o.lora_file + " loaded (" + lora.digest + ", rank " +
+                           std::to_string(lora.rank) + ", pairs " + std::to_string(lora.entries.size()) +
+                           ", scale " + std::to_string(lora.scale) + ")");
             lora_slots_ = hy4::lora_layout(lora, lora_host_);
             for (size_t i = 0; i < lora_slots_.size(); ++i) {
                 const auto& s = lora_slots_[i];
@@ -7229,6 +7413,14 @@ struct Model::Impl {
                       "; writer a/b dims are full-width)";
                 return false;
             }
+            // The c_j table is indexed by full-width GGUF columns; effective TP > 1 (including auto TP
+            // picked by plan()) splits writer columns and would silently miss the table. Downgrade honestly.
+            if (abl_per_layer && abl_pl.norm_preserve) {
+                if (tp > 1 || o.tp > 1) {
+                    abl_pl.norm_preserve = 0;
+                    info.push_back("INFO hy4 ablate: norm_preserve requires full-width writers (tp=1); disabled");
+                } else if (!build_abl_colnorm(err)) return false;
+            }
             if (!df_why.empty() && o.dfly2) {
                 info.push_back("INFO the DFly2 drafter is not loaded: " + df_why + ", and the answers with its drafts "
                                "would not be the same as without them - decoding without drafts");
@@ -7571,6 +7763,7 @@ struct Model::Impl {
                          cudaHostAllocPortable | cudaHostAllocMapped));
         CK(cudaHostAlloc(&h_valid, sizeof(float) * Tc, cudaHostAllocPortable | cudaHostAllocMapped));
         CK(cudaMallocHost(&h_pos, sizeof(int) * 3 * Tc));
+        if (o.vision) CK(cudaMallocHost(&h_rp, sizeof(int) * 6 * (size_t) (Tc + W)));
         // the routed experts in VRAM (INFO vram_slots): the layer split's per layer (n_res); tensor parallel's L holds
         // none - its members (TL) and helpers hold every expert's slices, so they are counted there
         int n_partial = 0, n_res = 0, n_all = 0;
@@ -9840,7 +10033,7 @@ struct Model::Impl {
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
             if (!replay_skip)
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                            l.hs_store(cur_));
+                            l.hs_store(cur_), nullptr, gp.rp);
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
                 const int D = g.ix_dim, KP = g.ix_kpool;
@@ -9852,7 +10045,7 @@ struct Model::Impl {
                     const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                     if (g1 > g0)
                         k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                                   l.pooled, s, ix_f16());
+                                   l.pooled, s, ix_f16(), gp.rp, (int) p0, T);
                 }
             }
             if (!ok2) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
@@ -9904,10 +10097,10 @@ struct Model::Impl {
                 for (int b = 0; b < T; ++b)
                     bc.p[b] = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx].kv;
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, nullptr, l.ring, gp.s4, (int) kv_fmt,
-                            k::KvHost{}, &bc);
+                            k::KvHost{}, &bc, gp.rp);
             } else {
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                            (int) kv_fmt, l.hs_store(cur_));
+                            (int) kv_fmt, l.hs_store(cur_), nullptr, gp.rp);
             }
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
@@ -9977,7 +10170,7 @@ struct Model::Impl {
         bool split_ov_done = false;
         if (split_ov) {
             ok = ok && mm(gp, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) ix_IH * ix_D, 1.0f, false);
-            k::rope(gp.iq, T, ix_IH, ix_D, (size_t) ix_IH * ix_D, ix_D - R, R, gp.pos, l.base, s);
+            k::rope(gp.iq, T, ix_IH, ix_D, (size_t) ix_IH * ix_D, ix_D - R, R, gp.pos, l.base, s, gp.rp);
             k::rmsnorm(gp.ik, ix_D, T, ix_D, l.ix_k_norm, g.eps, gp.ik, ix_D, s);
             ok = ok && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * ix_D}, {&l.ix_gate, gp.ivt + ix_D, (size_t) 2 * ix_D}},
                                 gp.ik, ix_D, T, false);
@@ -9986,7 +10179,7 @@ struct Model::Impl {
                 k::store_rows(gp.ivt, T, 2 * ix_D, l.ivg, ring, gp.pos, s, ix_f16());
                 if (g1 > g0)
                     k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), ix_KP, ix_D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, s, ix_f16());
+                               l.pooled, s, ix_f16(), gp.rp, (int) p0, T);
             }
             if (!ix_proj_grouped)
                 ok = ok && mm(gp, l.ix_proj, gp.xa, E, T, gp.wt, ix_IH, 1.0f / std::sqrt((float) ix_D * ix_IH));
@@ -10069,18 +10262,19 @@ struct Model::Impl {
                 for (int b = 0; b < T; ++b)
                     bc.p[b] = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx].kv;
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, nullptr, l.ring, s, (int) kv_fmt,
-                            k::KvHost{}, &bc);
+                            k::KvHost{}, &bc, gp.rp);
             } else {
                 for (int b = 0; b < T; ++b) {
                     SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
                     k::kv_store(gp.kvr + (size_t) b * KR, 1, KL, R, l.kv_a_norm, g.eps, gp.pos + b, l.base, sc.kv,
-                                l.res, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b]));
+                                l.res, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b]), nullptr,
+                                gp.rp ? gp.rp + 6 * b : nullptr);
                     sc.hi = std::max(sc.hi, batch_slots[b].pos + 1);
                 }
             }
         } else if (!afork) {
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                        l.hs_store(cur_));
+                        l.hs_store(cur_), nullptr, gp.rp);
         }
         if (!batch_n && df.on && df.tp_shadow && (tp <= 1 || tpm == 0) && !l.ext && l.res == 0) {
             const int dsl = df.slot(l.il);
@@ -10148,17 +10342,17 @@ struct Model::Impl {
         //  launch - else the three)
         const bool kb_pre = !attn_f16_ok && f8 && l.k_b.k == nope && l.k_b.type != kF32 && l.k_b.type != kBF16 &&
                             k::rope_q8_copy(gp.q, T, H, g.k_mla, nope, R, gp.pos, l.base, gp.qcat, (size_t) KR, KL,
-                                            q8o(true, gp.xq, gp.xd), s);
+                                            q8o(true, gp.xq, gp.xd), s, gp.rp);
         if (attn_f16_ok) {
             if (hip_qb_f16) {
                 ok = ok && mm_heads(gp, l.k_b, gp.q, ldq_qb, g.k_mla, T, H, gp.qcat, (size_t) H * KR, KR, false, true,
                                     true);
                 k::rope_copy_f16_in16((const uint16_t*) gp.q, ldq_qb, T, H, g.k_mla, nope, R, gp.pos, l.base,
-                                      (uint16_t*) gp.qcat, (size_t) KR, KL, s);
+                                      (uint16_t*) gp.qcat, (size_t) KR, KL, s, gp.rp);
             } else {
                 ok = ok && mm_heads(gp, l.k_b, gp.q, (size_t) H * g.k_mla, g.k_mla, T, H, gp.qcat, (size_t) H * KR, KR,
                                     false, false, true);
-                k::rope_copy_f16(gp.q, T, H, g.k_mla, nope, R, gp.pos, l.base, (uint16_t*) gp.qcat, (size_t) KR, KL, s);
+                k::rope_copy_f16(gp.q, T, H, g.k_mla, nope, R, gp.pos, l.base, (uint16_t*) gp.qcat, (size_t) KR, KL, s, gp.rp);
             }
 #if !defined(MAYA_USE_HIP)
             if (attn_fp8_ok) {
@@ -10167,7 +10361,7 @@ struct Model::Impl {
             }
 #endif
         } else {
-            if (!kb_pre) k::rope(gp.q, T, H, g.k_mla, (size_t) H * g.k_mla, nope, R, gp.pos, l.base, s);
+            if (!kb_pre) k::rope(gp.q, T, H, g.k_mla, (size_t) H * g.k_mla, nope, R, gp.pos, l.base, s, gp.rp);
             dbg("q_pe", l.il, gp, gp.q, (size_t) T * H, g.k_mla, R, nope);
             ok = ok && mm_heads(gp, l.k_b, gp.q, (size_t) H * g.k_mla, g.k_mla, T, H, gp.qcat, (size_t) H * KR, KR, kb_pre);
             if (!kb_pre) k::copy_cols(gp.q + nope, g.k_mla, gp.qcat + KL, KR, T * H, R, s);
@@ -10202,7 +10396,7 @@ struct Model::Impl {
             }
             if (!all_ix_all) {
                 ok = ok && mm(gp, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, false);
-                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, s);
+                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, s, gp.rp);
             }
             const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, s, q8o(f8, gp.xq, gp.xd));
             ok = ok && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}},
@@ -10220,7 +10414,7 @@ struct Model::Impl {
             }
             k::store_rows(gp.ivt, T, 2 * D, nullptr, ring, gp.pos, s, ix_f16(), &bivg);
             k::ix_pool_dev_batch(bivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, bpool, s,
-                                 ix_f16());
+                                 ix_f16(), gp.rp);
             if (all_ix_all && !any_wrapped) {
                 k::pos_plus1(gp.pos, T, gp.knk, s);
                 k::attention(gp.qcat, T, H, KL, R, nullptr, 0, nullptr, 0, nullptr, gp.knk, maxk, scale, l.sinks,
@@ -10294,7 +10488,7 @@ struct Model::Impl {
             if (!split_ov_done && !ix_all) {
                 // (forked: qr's int8 rows are the norm's second copy; ik's are its norm's own, forked or not)
                 ok = ok && mm(gi, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, fork && fork8 && qr_pre);
-                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si);
+                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si, gp.rp);
             }
             if (!split_ov_done) {
                 const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, si, q8o(f8, gi.xq, gi.xd));
@@ -10309,10 +10503,10 @@ struct Model::Impl {
                     k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, ix_f16());
                     if ((t_tp_cap || hs_capturing) && T <= W)
                         k::ix_pool_dev(l.ivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, l.pooled, si,
-                                       ix_f16());
+                                       ix_f16(), gp.rp);
                     else if (g1 > g0)
                         k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                                   l.pooled, si, ix_f16());
+                                   l.pooled, si, ix_f16(), gp.rp, (int) p0, T);
                 }
                 if (!ix_all && !ix_proj_grouped) {
                     ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
@@ -10717,7 +10911,7 @@ struct Model::Impl {
         part0(gp);
         float* ob_am =
 #if !defined(MAYA_USE_HIP)
-            (T >= 64 && gp.cc >= 89 && gp.fp8_amax) ? gp.fp8_amax : nullptr;
+            (T >= 64 && gp.cc >= 89 && gp.fp8_amax && !abl_col_norm_active()) ? gp.fp8_amax : nullptr;
 #else
             nullptr;
 #endif
@@ -10725,7 +10919,7 @@ struct Model::Impl {
         bool wo_xh16_ready = false;
         if (attn_f16_ok) {
             const bool hip_wo_f16 = !gp.blas && k::rdna_wmma_gpu() && !dump && !inject && l.wo.k == H * g.v_mla &&
-                                    (l.wo.k & 3) == 0 && l.wo.type != kBF16 && l.wo.type != kF32 && l.wo.type != kF16;
+                                    (l.wo.k & 3) == 0 && l.wo.type != kBF16 && l.wo.type != kF32 && l.wo.type != kF16 && !abl_col_norm_active();
             const int vb_w = H * g.v_mla;
             const int ldq16 = (hip_wo_f16 && vb_w >= 512 && (vb_w & 511) == 0 &&
                                (size_t) T * (size_t) (vb_w + 64) <= (size_t) gp.max_gemm_T * (size_t) H * (size_t) g.k_mla * 2)
@@ -10745,7 +10939,7 @@ struct Model::Impl {
             static const bool fuse_vb_gate_env =
                 !(std::getenv("HY4_FUSE_VB_GATE") && std::atoi(std::getenv("HY4_FUSE_VB_GATE")) == 0);
             const bool fused_vb_gate = fuse_vb_gate_env && o_packed && hip_wo_f16 && hip_gate_f16 && T >= 128 &&
-                                       g.v_mla >= 128 && (KL & 63) == 0 && (size_t) T * (size_t) ldo16 <= gp.xh16_n;
+                                       g.v_mla >= 128 && (KL & 63) == 0 && (size_t) T * (size_t) ldo16 <= gp.xh16_n && !abl_col_norm_active();
             if (fused_vb_gate) {
                 ok = ok && mm_heads(gp, l.v_b, gp.o, ldo_ht, (size_t) T * ldo_ht, T, H, (float*) gp.xh16,
                                     (size_t) ldo16, g.v_mla, false, true, true, true, (const uint16_t*) gp.g,
@@ -10764,7 +10958,7 @@ struct Model::Impl {
                                     g.v_mla, false, true, true, o_packed);
                 part(gp, "attn: v_b", T);
 #if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
-                if (!dump && l.wo.k == H * g.v_mla && can_nvfp4_mat(gp, l.wo, T)) {
+                if (!dump && l.wo.k == H * g.v_mla && can_nvfp4_mat(gp, l.wo, T) && !abl_col_norm_active()) {
                     const int tp = nvfp4_pad_T(gp, T);
                     const size_t x4_b = (((size_t) tp * (size_t) (l.wo.k / 2)) + 511ull) & ~511ull;
                     uint8_t* x4 = (uint8_t*) gp.xh16;
@@ -10800,7 +10994,7 @@ struct Model::Impl {
             part(gp, "attn: v_b", T);
             dbg("attn_kqv", l.il, gp, gp.ob, T, (size_t) H * g.v_mla);
             if (inject) ref_cmp("attn_kqv", l.il, gp, gp.ob, (size_t) T * H * g.v_mla, T);
-            const bool want_q8 = f8 && (H * g.v_mla) % 32 == 0 && l.wo.k == H * g.v_mla;
+            const bool want_q8 = f8 && (H * g.v_mla) % 32 == 0 && l.wo.k == H * g.v_mla && !abl_col_norm_active();
             wo_pre = k::sigmoid_mul(gp.ob, gp.g, (size_t) T * H * g.v_mla, s, q8o(want_q8, gp.xq, gp.xd),
                                     want_q8 ? nullptr : ob_am);
 #if !defined(MAYA_USE_HIP)
@@ -10808,6 +11002,7 @@ struct Model::Impl {
 #endif
         }
         dbg("attn_gated", l.il, gp, gp.ob, T, (size_t) H * g.v_mla);
+        abl_scale_writer(gp, l.il, 0, gp.ob, T, l.wo.k);
         ok = ok && mm(gp, l.wo, gp.ob, (size_t) H * g.v_mla, T, gp.y, E, 1.0f, wo_pre);
         if (wo_xh16_ready) {
             gp.x16_multi = false;
@@ -14481,7 +14676,8 @@ struct Model::Impl {
                 else k::q8_rows_dup(gp.lat, lat, T, lat, gp.x2q, gp.x2d, gp.s4);
                 CK(cudaEventRecord(gp.evj, gp.s4));   // (gp.lat/x2q/x2d ready -> unblock route handoff + routed_token before sh_down!)
                 const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf0, sf0, T, sf0, gp.hd, sf0, gp.s4,
-                                              q8o(sh_d.k == sf0, gp.xq4, gp.xd4));
+                                              q8o(sh_d.k == sf0 && !abl_col_norm_active(), gp.xq4, gp.xd4));
+                abl_scale_writer(gi, l.il, 1, gp.hd, T, sh_d.k);
                 ok = ok && mm(gi, sh_d, gp.hd, sf0, T, gp.cur, E, 1.0f, hd_pre);
                 if (ok && !sh_dec) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gi);
                 CK(cudaEventRecord(gp.evf2, gp.s4));  // (gp.cur ready before all_reduce / add)
@@ -14496,7 +14692,8 @@ struct Model::Impl {
                                    {&sh_u, gp.gu + (size_t) T * sf0, (size_t) sf0}}, gp.xf, E, T, true);
                 CK(cudaEventRecord(gp.evj, gp.s4));   // (gp.lat is ready for D2H + routed_token)
                 const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf0, sf0, T, sf0, gp.hd, sf0, gp.s4,
-                                              q8o(f8 && sh_d.k == sf0, gp.xq4, gp.xd4));
+                                              q8o(f8 && sh_d.k == sf0 && !abl_col_norm_active(), gp.xq4, gp.xd4));
+                abl_scale_writer(gi, l.il, 1, gp.hd, T, sh_d.k);
                 ok = ok && mm(gi, sh_d, gp.hd, sf0, T, gp.cur, E, 1.0f, hd_pre);
                 if (ok && !sh_dec) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gi);
                 CK(cudaEventRecord(gp.evf2, gp.s4));  // (gp.cur is ready for all_reduce / add)
@@ -14573,7 +14770,7 @@ struct Model::Impl {
                 !gp.blas && k::rdna_wmma_gpu() && T > W && !dump && !inject && !forked && !pforked && l.tpm < 0 &&
                 !hs_l && (sf & 3) == 0 && sh_g.type != kBF16 && sh_g.type != kF32 && sh_g.type != kF16 &&
                 sh_u.type != kBF16 && sh_u.type != kF32 && sh_u.type != kF16 && sh_d.type != kBF16 &&
-                sh_d.type != kF32 && sh_d.type != kF16 && sh_d.k == sf && (size_t) T * (size_t) sf <= gp.xh16_n;
+                sh_d.type != kF32 && sh_d.type != kF16 && sh_d.k == sf && (size_t) T * (size_t) sf <= gp.xh16_n && !abl_col_norm_active();
 #else
                 false;
 #endif
@@ -14705,7 +14902,8 @@ struct Model::Impl {
                                              {&l.sh_up, gp.gu + (size_t) T * sf, (size_t) sf}},
                                         gp.xf, E, T, xf_pre);
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
-                                                  q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
+                                                  q8o(f8 && l.sh_down.k == sf && !abl_col_norm_active(), gp.xq, gp.xd));
+                    abl_scale_writer(gp, l.il, 1, gp.hd, T, l.sh_down.k);
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
                     if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     sh_early = true;
@@ -14734,7 +14932,7 @@ struct Model::Impl {
                         l.sh_gate.type != kBF16 && l.sh_gate.type != kF32 && l.sh_gate.type != kF16 &&
                         l.sh_up.type != kBF16 && l.sh_up.type != kF32 && l.sh_up.type != kF16 &&
                         l.sh_down.type != kBF16 && l.sh_down.type != kF32 && l.sh_down.type != kF16 &&
-                        l.sh_down.k == sf && (size_t) T * (size_t) sf <= gp.xh16_n;
+                        l.sh_down.k == sf && (size_t) T * (size_t) sf <= gp.xh16_n && !abl_col_norm_active();
 #else
                         false;
 #endif
@@ -14755,6 +14953,7 @@ struct Model::Impl {
                         gp.x16_ld = (size_t) sf;
                         gp.x16_T = T;
                         gp.x16_k = sf;
+                        abl_scale_writer(gp, l.il, 1, gp.hd, T, l.sh_down.k);
                         ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
                         if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                         gp.x16_multi = false;
@@ -14765,6 +14964,7 @@ struct Model::Impl {
                                                  {&l.sh_up, gp.gu + (size_t) T * sf, (size_t) sf}},
                                             gp.xf, E, T, false);
                         k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s);
+                        abl_scale_writer(gp, l.il, 1, gp.hd, T, l.sh_down.k);
                         ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
                         if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     }
@@ -14794,7 +14994,8 @@ struct Model::Impl {
                 if (tp_ffn0_sh_early(tp_ffn0_fast, T <= W, forked, pforked, l.tpm >= 0, model_sum)) {   // (its down as well, beside the lane: off the GPU's path after the lane's
                     //  sum - the same kernels on the same rows, gp.cur added after the up-projection as before)
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
-                                                  q8o(f8 && sh_d.k == sf, gp.xq, gp.xd));
+                                                  q8o(f8 && sh_d.k == sf && !abl_col_norm_active(), gp.xq, gp.xd));
+                    abl_scale_writer(gp, l.il, 1, gp.hd, T, sh_d.k);
                     ok = ok && mm(gp, sh_d, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
                     if (ok && !sh_dec) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     sh_early = true;
@@ -15012,12 +15213,12 @@ struct Model::Impl {
                     ok = ok && routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr, nullptr, hs_q8);
                     if (hs_prof && l.il < 44) cudaEventRecord(hs_ev[l.il][3], s);
                     lat_pre = k::wait_pull_add(hs_fack, hsv, hs_y, gp.latout, (size_t) T * lat, s,
-                                               q8o(f8 && l.rup.k == lat, gp.xq, gp.xd));
+                                               q8o(f8 && l.rup.k == lat && !abl_col_norm_active(), gp.xq, gp.xd));
                     if (hs_prof && l.il < 44) cudaEventRecord(hs_ev[l.il][4], s);
                 }
             } else if (!routed_early) {
                 ok = ok && routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr,
-                                        (!lane_on && (l.tpm >= 0 ? model_sum : (f8 && T <= W))) ? &lat_pre : nullptr,
+                                        (!lane_on && (l.tpm >= 0 ? model_sum : (f8 && T <= W) && !abl_col_norm_active())) ? &lat_pre : nullptr,
                                         forked || hand_q8);
             }
             if (lane_on && !streamed) {   // (the GPU's experts run meanwhile)
@@ -15080,7 +15281,7 @@ struct Model::Impl {
                                                  {&l.sh_up, gp.gu + (size_t) T * sf, (size_t) sf}}, gp.xf, E, T, false);
                         bool hd_pre = false;
 #if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
-                        if (!f8 && l.sh_down.k == sf && can_nvfp4_mat(gp, l.sh_down, T)) {
+                        if (!f8 && l.sh_down.k == sf && can_nvfp4_mat(gp, l.sh_down, T) && !abl_col_norm_active()) {
                             const int tp = nvfp4_pad_T(gp, T);
                             const size_t x4_b = (((size_t) tp * (size_t) (sf / 2)) + 511ull) & ~511ull;
                             uint8_t* x4 = (uint8_t*) gp.xh16;
@@ -15097,12 +15298,12 @@ struct Model::Impl {
                         {
                             float* shd_am =
 #if !defined(MAYA_USE_HIP)
-                                (!f8 && T >= 64 && gp.cc >= 89 && gp.fp8_amax && sf <= g.n_lat * 2) ? gp.fp8_amax : nullptr;
+                                (!f8 && T >= 64 && gp.cc >= 89 && gp.fp8_amax && sf <= g.n_lat * 2 && !abl_col_norm_active()) ? gp.fp8_amax : nullptr;
 #else
                                 nullptr;
 #endif
                             hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
-                                               q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd), shd_am);
+                                               q8o(f8 && l.sh_down.k == sf && !abl_col_norm_active(), gp.xq, gp.xd), shd_am);
 #if !defined(MAYA_USE_HIP)
                             if (shd_am) gp.fp8_pre_x = gp.hd;
 #endif
@@ -15123,6 +15324,7 @@ struct Model::Impl {
                             false;
 #endif
                         gp.cur_is_bf16 = sh_bf16_out;
+                        abl_scale_writer(gp, l.il, 1, gp.hd, T, l.sh_down.k);
                         ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre, sh_bf16_out);
                         if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                         if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
@@ -15135,7 +15337,7 @@ struct Model::Impl {
                                                 false);
                         bool hd_pre = false;
 #if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
-                        if (!f8 && l.sh_down.k == sf && can_nvfp4_mat(gp, l.sh_down, T)) {
+                        if (!f8 && l.sh_down.k == sf && can_nvfp4_mat(gp, l.sh_down, T) && !abl_col_norm_active()) {
                             const int tp = nvfp4_pad_T(gp, T);
                             const size_t x4_b = (((size_t) tp * (size_t) (sf / 2)) + 511ull) & ~511ull;
                             uint8_t* x4 = (uint8_t*) gp.xh16;
@@ -15152,12 +15354,12 @@ struct Model::Impl {
                         {
                             float* shd_am =
 #if !defined(MAYA_USE_HIP)
-                                (!f8 && T >= 64 && gp.cc >= 89 && gp.fp8_amax && sf <= g.n_lat * 2) ? gp.fp8_amax : nullptr;
+                                (!f8 && T >= 64 && gp.cc >= 89 && gp.fp8_amax && sf <= g.n_lat * 2 && !abl_col_norm_active()) ? gp.fp8_amax : nullptr;
 #else
                                 nullptr;
 #endif
                             hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
-                                               q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd), shd_am);
+                                               q8o(f8 && l.sh_down.k == sf && !abl_col_norm_active(), gp.xq, gp.xd), shd_am);
 #if !defined(MAYA_USE_HIP)
                             if (shd_am) gp.fp8_pre_x = gp.hd;
 #endif
@@ -15178,6 +15380,7 @@ struct Model::Impl {
                             false;
 #endif
                         gp.cur_is_bf16 = sh_bf16_out;
+                        abl_scale_writer(gp, l.il, 1, gp.hd, T, l.sh_down.k);
                         ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre, sh_bf16_out);
                         if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     }
@@ -15186,6 +15389,7 @@ struct Model::Impl {
                     if (ok) all_reduce(l.tpm, gp, gp.latout, (size_t) T * lat, v, true, &l, 2, T, nullptr);
                     mark(l.tpm, gp, l.il, 5);
                     if (!gp.defer) {
+                        abl_scale_writer(gp, l.il, 2, gp.latout, T, l.rup.k);
                         ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, false);
                         if (ok) lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                         k::add(gp.y, gp.cur, (size_t) T * E, s);
@@ -15193,6 +15397,7 @@ struct Model::Impl {
                     if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                     return ok;
                 }
+                abl_scale_writer(gp, l.il, 2, gp.latout, T, l.rup.k);
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
                 if (ok) lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                 const bool add_sh = !tp_sh_rep || sh_dec || l.tpm == 0;
@@ -15201,7 +15406,8 @@ struct Model::Impl {
                         ok = ok && mm_multi(gp, {{&sh_g, gp.gu, (size_t) sf},
                                                  {&sh_u, gp.gu + (size_t) T * sf, (size_t) sf}}, gp.xf, E, T, false);
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
-                                                  q8o(f8 && sh_d.k == sf, gp.xq, gp.xd));
+                                                  q8o(f8 && sh_d.k == sf && !abl_col_norm_active(), gp.xq, gp.xd));
+                    abl_scale_writer(gp, l.il, 1, gp.hd, T, sh_d.k);
                     ok = ok && mm(gp, sh_d, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
                     if (ok && !sh_dec) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                 }
@@ -15219,17 +15425,20 @@ struct Model::Impl {
             if (l.tpm >= 0) {   // (tensor parallel: [the experts' latent sum | the shared expert's] summed, then up)
                 float* sh = gp.latout + (size_t) T * lat;
                 k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s);
+                abl_scale_writer(gp, l.il, 1, gp.hd, T, l.sh_down.k);
                 ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, sh, E);
                 if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, sh, T, gp);
                 mark(l.tpm, gp, l.il, 4);
                 if (ok) all_reduce(l.tpm, gp, gp.latout, (size_t) T * (lat + E), v, false);
                 mark(l.tpm, gp, l.il, 5);
+                abl_scale_writer(gp, l.il, 2, gp.latout, T, l.rup.k);
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
                 if (ok) lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                 k::add(gp.y, sh, (size_t) T * E, s);
                 if (!ok && err.empty()) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                 return ok;
             }
+            abl_scale_writer(gp, l.il, 2, gp.latout, T, l.rup.k);
             ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
             if (ok) lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
             dbg("ffn_moe_up", l.il, gp, gp.y, T, E);
@@ -15247,6 +15456,7 @@ struct Model::Impl {
                     gp.x16_ld = (size_t) sf;
                     gp.x16_T = T;
                     gp.x16_k = sf;
+                    abl_scale_writer(gp, l.il, 1, gp.hd, T, l.sh_down.k);
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
                     if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     gp.x16_multi = false;
@@ -15254,7 +15464,8 @@ struct Model::Impl {
                     gp.x16_mode = 0;
                 } else {
                     const bool hd_pre = k::swiglu_fast_q8(gp.gu, gp.gu + (size_t) T * sf, T, sf, gp.hd, s,
-                                                          q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
+                                                          q8o(f8 && l.sh_down.k == sf && !abl_col_norm_active(), gp.xq, gp.xd));
+                    abl_scale_writer(gp, l.il, 1, gp.hd, T, l.sh_down.k);
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
                     if (ok) lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                 }
@@ -15583,6 +15794,7 @@ struct Model::Impl {
                 const int ts = std::min(A, T - r0);
                 Gpu gs = hg;
                 gs.pos = hg.pos + r0;
+                if (hg.rp) gs.rp = hg.rp + 6 * r0;
                 float* const saved_hin = mtp_hin;
                 mtp_hin = saved_hin + (size_t) r0 * E;
                 const bool ok_sub = mtp_forward(ids + r0, ts, p0 + r0, 0, err, head, &gs, no_head, emb_off + r0);
@@ -15722,6 +15934,10 @@ struct Model::Impl {
             const int nT = (int) std::min<int64_t>(upto - a, step);
             for (int t = 0; t < nT; ++t) cpos[t] = (int) (a + t);
             CK(cudaMemcpyAsync(hg.pos, cpos, sizeof(int) * nT, cudaMemcpyHostToDevice, hg.s));
+            const int win_T = rp_T;
+            rp_fill(cpos, nT);
+            rp_T = win_T;
+            if (!rp_up(hg, nT, hg.s)) return false;
             for (int t = 0; t < nT; ) {
                 const int64_t q = a + t;
                 if (q == 0) {
@@ -15740,6 +15956,8 @@ struct Model::Impl {
         }
         if (!pp_hpos) std::copy(pos_save.begin(), pos_save.end(), SP_POS());
         CK(cudaMemcpyAsync(hg.pos, pp_hpos ? pp_hpos : SP_POS(), sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+        rp_fill(pp_hpos ? pp_hpos : SP_POS(), rp_T);
+        if (!rp_up(hg, rp_T, hg.s)) return false;
         SP_MTPDONE() = upto;
         return true;
     }
@@ -15863,6 +16081,8 @@ struct Model::Impl {
             const int64_t q0 = c0 + (int64_t) a;
             for (int t = 0; t < nT; ++t) h_pos[t] = (int) (q0 + t);
             CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * nT, cudaMemcpyHostToDevice, hg.s));
+            rp_fill(h_pos, nT);
+            if (!rp_up(hg, nT, hg.s)) return false;
             for (int t = 0; t < nT; ) {   // (the trunk's state a position before each row: the ring's, in runs)
                 const int64_t q = q0 + t;
                 if (q == 0) {
@@ -15893,6 +16113,8 @@ struct Model::Impl {
                 if (dprof) tq = now_s();
                 h_pos[0] = (int) (pos + i);
                 CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int), cudaMemcpyHostToDevice, hg.s));
+                rp_fill(h_pos, 1);
+                if (!rp_up(hg, 1, hg.s)) return false;
                 if (!mtp_forward(&cur, 1, pos + i, 1, err, &out_draft, nullptr, draft_tp)) return false;
                 if (dprof) dp_q[1] += now_s() - tq;
             }
@@ -16333,7 +16555,10 @@ struct Model::Impl {
             err = "token id " + std::to_string(tok) + " outside the vocabulary";
             return false;
         }
-        Gpu& hg = G[(size_t) head_gpu];
+        // (HY4_SPLITPIPE) keep the draft's rp pointer in a local Gpu copy: head_gpu is the
+        // SplitPipe worker's GPU, whose Gpu::rp must not be overwritten by the main thread.
+        Gpu hg_local = G[(size_t) head_gpu];
+        Gpu& hg = hg_local;
         CK(cudaSetDevice(hg.dev));
         cudaStream_t s = hg.s;
         if (df.h2d_pending && df.ev_h2d) {
@@ -16360,9 +16585,14 @@ struct Model::Impl {
         if (!dmp && df.tok_d != nullptr) {
             df.h_ctl[0] = tok; df.h_ctl[1] = (int) pos; df.h_ctl[2] = (int) row; df.h_ctl[3] = (int) ((pos - 1) % ring);
             CK(cudaMemcpyAsync(df.ctl, df.h_ctl, sizeof(int) * 4, cudaMemcpyHostToDevice, s));
+            int bp[W];   // (the block's places: dfly_prep_block makes hg.pos of them on the GPU)
+            for (int t = 0; t < T; ++t) bp[t] = (int) (pos + t);
+            rp_fill(bp, T, false);
+            if (!rp_up(hg, T, s, 0, false)) return false;
             DflyGraphKey gkey{};
             const bool gkey_ok = make_dfly_graph_key(cur_, n, df.n, df.snap, df.snap_nk, hring, [&](int li) {
                 const Layer& dl = df.L[(size_t) li]; return DflyGraphLayerPtrs{dl.kv, dl.res > 0 ? dl.tag : nullptr, dl.res > 0 ? dl.hrows : nullptr}; }, gkey);
+            gkey.rp = hg.rp;   // (a captured graph holds the pointer: null without pictures)
             auto run_body = [&](bool capturing) -> bool {
                 static const bool dfly_prof = std::getenv("HY4_DFLY_PROF") != nullptr;
                 const bool dpr = dfly_prof && !capturing && !(gkey_ok && df.graph_cache.lookup(gkey)) && df.rounds == 5;
@@ -16664,6 +16894,8 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(df.e0, df.x, rb, cudaMemcpyDeviceToDevice, s));
         for (int t = 0; t < T; ++t) SP_POS()[t] = (int) (pos + t);
         CK(cudaMemcpyAsync(hg.pos, SP_POS(), sizeof(int) * T, cudaMemcpyHostToDevice, s));
+        rp_fill(SP_POS(), T, false);
+        if (!rp_up(hg, T, s, 0, false)) return false;
         // the trunk's state at pos - 1 into the first row (and rows 1..2 under fuse012)
         const float* hl = SP_HRING() + (size_t) ((pos - 1) % ring) * E;
         k::rmsnorm(df.x, E, 1, E, df.enorm, g.eps, df.in, 2 * (size_t) E, s);
@@ -17238,6 +17470,7 @@ struct Model::Impl {
             hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
             hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
         }
+        rp_fill(hp, T);
         return true;
     }
     // Peer GPU worker loop for helper split: runs each MoE layer's cold routed experts in parallel with Lead.
@@ -17601,7 +17834,7 @@ struct Model::Impl {
             l.sh_gate.type != kBF16 && l.sh_gate.type != kF32 && l.sh_gate.type != kF16 &&
             l.sh_up.type != kBF16 && l.sh_up.type != kF32 && l.sh_up.type != kF16 &&
             l.sh_down.type != kBF16 && l.sh_down.type != kF32 && l.sh_down.type != kF16 &&
-            l.sh_down.k == sf && (size_t) Th * (size_t) sf <= gp.xh16_n;
+            l.sh_down.k == sf && (size_t) Th * (size_t) sf <= gp.xh16_n && !abl_col_norm_active();
 #else
             false;
 #endif
@@ -17624,6 +17857,7 @@ struct Model::Impl {
             gp.x16_ld = (size_t) sf;
             gp.x16_T = Th;
             gp.x16_k = sf;
+            abl_scale_writer(gp, l.il, 1, gp.hd, Th, l.sh_down.k);
             const bool ok_sd = mm(gp, l.sh_down, gp.hd, sf, Th, cur_h, E);
             gp.x16_multi = false;
             gp.x16_made = nullptr;
@@ -17640,6 +17874,7 @@ struct Model::Impl {
                 return false;
             }
             k::swiglu(gp.gu, gp.gu + (size_t) Th * sf, sf, Th, sf, gp.hd, sf, s);
+            abl_scale_writer(gp, l.il, 1, gp.hd, Th, l.sh_down.k);
             if (!mm(gp, l.sh_down, gp.hd, sf, Th, cur_h, E)) {
                 err = "layer " + std::to_string(l.il) + ": shared down GEMM failed";
                 return false;
@@ -17681,6 +17916,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(cpo_h, y_h, n_lat * sizeof(float), cudaMemcpyHostToDevice, s));
             k::add(latout_h, cpo_h, n_lat, s);
         }
+        abl_scale_writer(gp, l.il, 2, latout_h, Th, l.rup.k);
         if (!mm(gp, l.rup, latout_h, lat, Th, gp.y, E)) {
             err = "layer " + std::to_string(l.il) + ": rup GEMM failed";
             return false;
@@ -17812,7 +18048,7 @@ struct Model::Impl {
                     gp.x16_T = T;
                     gp.x16_k = E;
                 } else if (!ffn_pre_done) {
-                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, -1, l.hcf_fn, nullptr, true);
+                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, -1, l.hcf_fn, nullptr, true, nullptr, l.il);
                 }
             }
             if (do_hs_prof) cudaEventRecord(hs_ev[l.il][1], gp.s);
@@ -17854,7 +18090,7 @@ struct Model::Impl {
                     gp.x16_k = E;
                 } else if (!hc_pre_done) {
                     if (y_add) k::add(gp.y, y_add, (size_t) T * E, gp.s);
-                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, -1, next_fn, nullptr, true);
+                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, -1, next_fn, nullptr, true, nullptr, l.il);
                 }
             }
             if (do_hs_prof) cudaEventRecord(hs_ev[l.il][5], gp.s);
@@ -18017,7 +18253,7 @@ struct Model::Impl {
                 const int n_pool = ix_all ? 0 : (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt, ablating(), lora_on_cur(), ix_all, greedy_top, batch_n > 0, bkey};
+                const HsGraphKey key{T, want, p_bkt, ablating(), lora_on_cur(), ix_all, greedy_top, batch_n > 0, bkey, rp_on()};
                 Gpu& lgp = G[(size_t) g_lead_idx];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -18039,6 +18275,7 @@ struct Model::Impl {
                         cap_ok = cudaMemcpyAsync(lgp.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, lgp.s) == cudaSuccess &&
                                  cudaMemcpyAsync(lgp.lo, h_pos + Tc, sizeof(int) * T, cudaMemcpyHostToDevice, lgp.s) == cudaSuccess &&
                                  cudaMemcpyAsync(lgp.nk, h_pos + 2 * Tc, sizeof(int) * T, cudaMemcpyHostToDevice, lgp.s) == cudaSuccess &&
+                                 rp_up(lgp, T, lgp.s) &&
                                  cudaMemcpyAsync(lgp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, lgp.s) == cudaSuccess;
                         if (cap_ok) k::expand_streams(lgp.cur, T, hc, E, lgp.x, lgp.s);
                         lgp.hc_part_ready = false;
@@ -18177,6 +18414,7 @@ struct Model::Impl {
             Gpu& gp = G[(size_t) hs_lead];
             CK(cudaSetDevice(gp.dev));
             CK(cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s));
+            if (!rp_up(gp, T, gp.s)) return false;
             CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, gp.s));
             k::expand_streams(gp.cur, T, hc, E, gp.x, gp.s);
 
@@ -18216,19 +18454,23 @@ struct Model::Impl {
                 if (!pp_sub) {
                     float* const sx = gp.x;
                     int* const sp = gp.pos;
+                    const int* const srp = gp.rp;
                     gp.x = sx + (size_t) r0 * hc * E;
                     gp.pos = sp + r0;
+                    if (srp) gp.rp = srp + 6 * r0;
                     bool ok_h = true;
                     if (l.eg >= 0 && !engram(l, gp, Th, err, r0)) ok_h = false;
                     if (ok_h && !attention(l, gp, Th, p0 + r0, err)) ok_h = false;
                     gp.x = sx;
                     gp.pos = sp;
+                    gp.rp = srp;
                     return ok_h;
                 }
                 auto one = [&](int rr, int ts) -> bool {
                     Gpu gs = gp;
                     gs.x = gp.x + (size_t) (r0 + rr) * hc * E;
                     gs.pos = gp.pos + (r0 + rr);
+                    if (gp.rp) gs.rp = gp.rp + 6 * (r0 + rr);
                     gs.lo = gp.lo + (r0 + rr);
                     gs.nk = gp.nk + (r0 + rr);
                     if (l.eg >= 0 && !engram(l, gs, ts, err, r0 + rr)) return false;
@@ -18247,18 +18489,22 @@ struct Model::Impl {
                     if (!pp_sub) {
                         float* const sx = gp.x;
                         int* const sp = gp.pos;
+                        const int* const srp = gp.rp;
                         gp.x = sx + (size_t) r0 * hc * E;
                         gp.pos = sp + r0;
+                        if (srp) gp.rp = srp + 6 * r0;
                         const bool ok_d = (l.eg < 0 || engram(l, gp, Th, err, r0)) &&
                                           attention(l, gp, Th, p0 + r0, err) && ffn(l, gp, Th, err);
                         gp.x = sx;
                         gp.pos = sp;
+                        gp.rp = srp;
                         if (!ok_d) { hs_stop(false); return false; }
                     } else {
                         auto one = [&](int rr, int ts) -> bool {
                             Gpu gs = gp;
                             gs.x = gp.x + (size_t) (r0 + rr) * hc * E;
                             gs.pos = gp.pos + (r0 + rr);
+                            if (gp.rp) gs.rp = gp.rp + 6 * (r0 + rr);
                             gs.lo = gp.lo + (r0 + rr);
                             gs.nk = gp.nk + (r0 + rr);
                             const bool ok_d = (l.eg < 0 || engram(l, gs, ts, err, r0 + rr)) &&
@@ -18339,7 +18585,8 @@ struct Model::Impl {
                     (T <= W ? (cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess &&
                                cudaMemcpyAsync(gp.lo, h_pos + Tc, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess &&
                                cudaMemcpyAsync(gp.nk, h_pos + 2 * Tc, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess)
-                            : cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s) == cudaSuccess);
+                            : cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s) == cudaSuccess) &&
+                    rp_up(gp, T, gp.s);
                 if (!pos_ok) {
                     err = "GPU " + std::to_string(gp.dev) + ": host-to-device copy failed";
                     hs_stop(false);
@@ -18386,6 +18633,7 @@ struct Model::Impl {
                     gs.x = gp.x + (size_t) r0 * hc * E;
                     gs.pos = gp.pos + r0;   // (its three arrays Tc apart: the sub-chunk's rows of each)
                     gs.row0 = r0;
+                    if (gp.rp) gs.rp = gp.rp + 6 * r0;
                     if (l.eg >= 0 && !engram(l, gs, ts, err, r0)) { hs_stop(false); return false; }
                     if (!attention(l, gs, ts, p0 + r0, err)) { hs_stop(false); return false; }
                     if (l.dense && !ffn(l, gs, ts, err)) { hs_stop(false); return false; }
@@ -18499,6 +18747,10 @@ struct Model::Impl {
         }
         if (cur != head_gpu) {   // (the final state and the positions: the head's GPU may hold no layer)
             CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+            // (HY4_SPLITPIPE) the worker owns head_gpu's rp (its own view); stage0 must not overwrite it here
+            if (!(t_sp_stage == 0 && sp.capable)) {
+                if (!rp_up(hg, T, hg.s)) return false;
+            }
             if (!hand_off(cur, head_gpu, hg.x, G[(size_t) cur].x, sizeof(float) * T * hc * E, err)) {
                 hs_stop(false);
                 return false;
@@ -18706,6 +18958,8 @@ struct Model::Impl {
             const double tm = prof ? (cudaStreamSynchronize(hg.s), now_s()) : 0.0;
             if (mtp_async && T > W) {   // (its own scratch and stream, queued by its thread: beside the next chunk)
                 CK(cudaMemcpyAsync(hm.pos, hg.pos, sizeof(int) * 3 * Tc, cudaMemcpyDeviceToDevice, hg.s));
+                hm.rp = hg.rp ? hm.rp0 : nullptr;
+                if (hm.rp) CK(cudaMemcpyAsync(hm.rp0, hg.rp, sizeof(int) * 6 * (size_t) T, cudaMemcpyDeviceToDevice, hg.s));
                 CK(cudaEventRecord(ev_hin, hg.s));
                 k::submit(hg.s);   // (AMD under Windows: the MTP pass's stream waits for this on the GPU)
                 mtp_ids.assign(ids, ids + T);
@@ -18976,7 +19230,8 @@ struct Model::Impl {
         std::vector<Layer> layers;               // view of L[] with kv/pooled/ivg from s.caches
         std::vector<Layer> df_layers;            // view of df.L[] (ext draft layers) with kv rebound
         int* pos = nullptr;                      // pinned [3][Tc], independent of h_pos
-        size_t pos_n = 0;
+        int* rp = nullptr;                       // pinned [Tc][6] M-RoPE positions, independent of h_rp
+        size_t pos_n = 0, rp_n = 0;
         uint8_t* eg = nullptr;                   // pinned per-slot Engram staging (HY4_SP_PREFILL)
         float* valid = nullptr;
         float* egs = nullptr;
@@ -18987,28 +19242,29 @@ struct Model::Impl {
         ~SpView() { free_ptrs(); }
         SpView(SpView&& o) noexcept
             : s(std::move(o.s)), layers(std::move(o.layers)), df_layers(std::move(o.df_layers)),
-              pos(o.pos), pos_n(o.pos_n), eg(o.eg), valid(o.valid), egs(o.egs),
+              pos(o.pos), rp(o.rp), pos_n(o.pos_n), rp_n(o.rp_n), eg(o.eg), valid(o.valid), egs(o.egs),
               eg_n(o.eg_n), valid_n(o.valid_n), egs_n(o.egs_n) {
-            o.pos = nullptr; o.eg = nullptr; o.valid = nullptr; o.egs = nullptr;
-            o.pos_n = o.eg_n = o.valid_n = o.egs_n = 0;
+            o.pos = nullptr; o.rp = nullptr; o.eg = nullptr; o.valid = nullptr; o.egs = nullptr;
+            o.pos_n = o.rp_n = o.eg_n = o.valid_n = o.egs_n = 0;
         }
         SpView& operator=(SpView&& o) noexcept {
             if (this != &o) {
                 free_ptrs();
                 s = std::move(o.s); layers = std::move(o.layers); df_layers = std::move(o.df_layers);
-                pos = o.pos; pos_n = o.pos_n; eg = o.eg; valid = o.valid; egs = o.egs;
+                pos = o.pos; rp = o.rp; pos_n = o.pos_n; rp_n = o.rp_n; eg = o.eg; valid = o.valid; egs = o.egs;
                 eg_n = o.eg_n; valid_n = o.valid_n; egs_n = o.egs_n;
-                o.pos = nullptr; o.eg = nullptr; o.valid = nullptr; o.egs = nullptr;
-                o.pos_n = o.eg_n = o.valid_n = o.egs_n = 0;
+                o.pos = nullptr; o.rp = nullptr; o.eg = nullptr; o.valid = nullptr; o.egs = nullptr;
+                o.pos_n = o.rp_n = o.eg_n = o.valid_n = o.egs_n = 0;
             }
             return *this;
         }
         void free_ptrs() {
             if (pos) { cudaFreeHost(pos); pos = nullptr; }
+            if (rp) { cudaFreeHost(rp); rp = nullptr; }
             if (eg) { cudaFreeHost(eg); eg = nullptr; }
             if (valid) { cudaFreeHost(valid); valid = nullptr; }
             if (egs) { cudaFreeHost(egs); egs = nullptr; }
-            pos_n = eg_n = valid_n = egs_n = 0;
+            pos_n = rp_n = eg_n = valid_n = egs_n = 0;
         }
     };
     std::vector<SpView> sp_view;             // one per conversation slot (>= 2)
@@ -19209,6 +19465,11 @@ struct Model::Impl {
                 }
                 V.pos_n = hpos_b;
                 std::memcpy(V.pos, h_pos, hpos_b);
+                const size_t rp_b = sizeof(int) * 6 * (size_t) (Tc + W);
+                if (cudaMallocHost(&V.rp, rp_b) != cudaSuccess) {
+                    (void) cudaGetLastError(); err = "SplitPipe: view rp not allocated"; okay = false; break;
+                }
+                V.rp_n = rp_b;
             }
         }
         if (!okay) {
@@ -19377,6 +19638,10 @@ struct Model::Impl {
         // SplitPipe draft-fix: stage1's layers all live on g1 (cur==l.gpu), so run_layers' pos H2D never fires
         // and g1.pos would stay stale from the previous round / other slot.  Seed it from this view's own pos.
         CK(cudaMemcpyAsync(gb.pos, SP_POS(), sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gb.s));
+        if (rp_on()) {
+            rp_fill(SP_POS(), J.T);
+            if (!rp_up(gb, J.T, gb.s)) return false;
+        } else gb.rp = nullptr;
         int cur = sp.g1;
         bool hc_pre_done = false;
         const int* ids = J.ids.data();
@@ -19385,6 +19650,7 @@ struct Model::Impl {
         Gpu& hg = G[(size_t) head_gpu];
         CK(cudaSetDevice(hg.dev));
         CK(cudaMemcpyAsync(hg.pos, SP_POS(), sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+        if (rp_on()) { if (!rp_up(hg, J.T, hg.s)) return false; } else hg.rp = nullptr;
         if (!head_tail(ids, J.T, J.p0, J.want, J.logits_out, err)) return false;   // head_on_g1: no tail handoff
         CK(cudaEventRecord(sp.ev_rx_free[k], gb.s));
         return true;
@@ -20526,6 +20792,7 @@ struct Model::Impl {
                             p2p_ring_active(gv.ring_full_T > 0 ? gv.ring_full_T : T * 2);
         gv.cur_is_bf16 = false;
         if (!l.dense && tp_sh_rep && p2p_ring_active(gv.ring_full_T > 0 ? gv.ring_full_T : T * 2)) {
+            abl_scale_writer(gv, l.il, 2, gv.latout, T, g.n_lat);
             if (!mm(gv, l.rup, gv.latout, g.n_lat, T, gv.y, g.n_embd, 1.0f, false, y_bf16)) {
                 err = "layer " + std::to_string(l.il) + ": ffn_in ffn_routed_up failed";
                 return false;
@@ -20723,6 +20990,7 @@ struct Model::Impl {
                 }
                 const uint64_t gkey = (uint64_t) T | (ix_all ? 0x100ull : 0ull) | (ablating() ? 0x200ull : 0ull) |
                                       (lora_on_cur() ? 0x800ull : 0ull) |
+                                      (rp_on() ? 0x1000ull : 0ull) |
                                       (batch_n > 0 ? (0x400ull | (bkey << 16)) : ((uint64_t) cur_ << 16));
                 auto it = gp.tp_graphs.find(gkey);
                 if (it == gp.tp_graphs.end()) {
@@ -20754,6 +21022,7 @@ struct Model::Impl {
                                 cudaSuccess &&
                             cudaMemcpyAsync(gp.nk, h_pos + 2 * Tc, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) ==
                                 cudaSuccess &&
+                            rp_up(gp, T, gp.s) &&
                             cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * g.n_embd, cudaMemcpyHostToDevice, gp.s) ==
                                 cudaSuccess;
                         if (cap_ok) k::expand_streams(gp.cur, T, g.hc, g.n_embd, gp.x, gp.s);
@@ -20828,6 +21097,7 @@ struct Model::Impl {
             } else {
                 CK(cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s));
             }
+            if (!rp_up(gp, T, gp.s)) return false;
             if (x_bf16 && h_x_bf16) {
                 CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(uint16_t) * T * g.n_embd, cudaMemcpyHostToDevice, gp.s));
                 const int hA = half_rows(T), hB = T - hA;
@@ -21090,6 +21360,7 @@ struct Model::Impl {
                     if (tp_sh_rep) {
                         ring_send_helper(gv.latout, (size_t) Th * lat, q, v, gp.s);
                     } else {
+                        abl_scale_writer(gv, l.il, 2, gv.latout, Th, l.rup.k);
                         if (!mm(gv, l.rup, gv.latout, lat, Th, gv.y, g.n_embd)) {
                             err = "the helper's ffn_routed_up did not take its shapes";
                             return false;
@@ -21098,6 +21369,7 @@ struct Model::Impl {
                         ring_send_helper(gv.y, (size_t) Th * g.n_embd, q, v, gp.s);
                     }
                 } else {
+                    abl_scale_writer(gv, l.il, 2, gv.latout, Th, l.rup.k);
                     if (!mm(gv, l.rup, gv.latout, lat, Th, gv.y, g.n_embd)) {
                         err = "the helper's ffn_routed_up did not take its shapes";
                         return false;
@@ -21174,6 +21446,7 @@ struct Model::Impl {
                         if (tp_sh_rep) {
                             ring_send_helper(gp.latout, (size_t) T * lat, 0, v, gp.s);
                         } else {
+                            abl_scale_writer(gp, l.il, 2, gp.latout, T, l.rup.k);
                             if (!mm(gp, l.rup, gp.latout, lat, T, gp.y, g.n_embd, 1.0f, false)) {
                                 err = "the helper's ffn_routed_up did not take its shapes";
                                 return false;
@@ -21182,6 +21455,7 @@ struct Model::Impl {
                             ring_send_helper(gp.y, (size_t) T * g.n_embd, 0, v, gp.s);
                         }
                     } else {
+                        abl_scale_writer(gp, l.il, 2, gp.latout, T, l.rup.k);
                         if (!mm(gp, l.rup, gp.latout, lat, T, gp.y, g.n_embd, 1.0f, lat_pre && T <= W)) {
                             err = "the helper's ffn_routed_up did not take its shapes";
                             return false;
@@ -21310,7 +21584,8 @@ struct Model::Impl {
                              : helper_forward(m - N, T, v0, errs[(size_t) m]);
             if (ok2 && pre_head && m == N) {
                 Gpu& hg = G[(size_t) head_gpu];
-                if (cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, hg.s) != cudaSuccess) {
+                if (cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, hg.s) != cudaSuccess ||
+                    !rp_up(hg, T, hg.s)) {
                     errs[(size_t) m] = "head_tail: pos copy failed";
                     ok2 = false;
                 } else if (pre_hcur) {
@@ -21468,6 +21743,7 @@ struct Model::Impl {
                 CK(cudaSetDevice(hg.dev));
                 if (T <= W) CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, hg.s));
                 else CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+                if (!rp_up(hg, T, hg.s)) return false;
                 k::wait_pull(tp_fx, xv, hg.x, tp_xo, (size_t) T * g.hc * E, hg.s);
                 if (!head_tail(ids, T, p0, want, logits_out, err)) ok = false;
             } else if (want > 0) {
@@ -21475,6 +21751,7 @@ struct Model::Impl {
                 CK(cudaSetDevice(hg.dev));
                 const int off = T - want;
                 CK(cudaMemcpyAsync(hg.pos, h_pos + off, sizeof(int) * want, cudaMemcpyHostToDevice, hg.s));
+                if (!rp_up(hg, want, hg.s, off)) return false;
                 k::wait_pull(tp_fx, xv, hg.x, tp_xo, (size_t) want * g.hc * E, hg.s);
                 if (!head_tail(ids + off, want, p0 + off, want, logits_out, err)) ok = false;
             }
@@ -22207,7 +22484,8 @@ std::string Model::slot_identity_for(bool ablated, bool lora_on) const {
                      //  HY4_IX_F16=1 on a non-Q8 latent makes ix_f16() exceed kv_8bit() -> tag, so stale
                      //  F32-indexer caches cannot be hit at the new 2B row width)
                      (I.ix_f16() && !I.kv_8bit() ? "#i16" : std::string()) +
-                     " mtp=" + (I.M.mtp ? "1" : "0");
+                     " mtp=" + (I.M.mtp ? "1" : "0") +
+                     (I.o.vision ? " pics=mrope" : "");   // (kept before pictures had rows and columns: not taken back)
     std::vector<std::pair<std::string, uintmax_t>> files;
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(I.pk.dir, ec))
@@ -22217,12 +22495,18 @@ std::string Model::slot_identity_for(bool ablated, bool lora_on) const {
         if (name.find("expert-hot") == std::string::npos && name.find("vram-late") == std::string::npos &&
             name.rfind("slot", 0) != 0)   // (the files a start writes itself are not the model)
             id += " " + name + ":" + std::to_string(size);
-    if (ablated && !I.abl_on.empty()) {
+    if (ablated && !lora_on && !I.abl_on.empty()) {
         uint64_t h = 14695981039346656037ull;
         const uint8_t* p = reinterpret_cast<const uint8_t*>(I.abl_dir.data());
         for (size_t i = 0; i < I.abl_dir.size() * sizeof(float); ++i) {
             h ^= p[i];
             h *= 1099511628211ull;
+        }
+        if (I.abl_per_layer) {
+            const uint8_t* q = reinterpret_cast<const uint8_t*>(I.abl_scales.data());
+            for (size_t i = 0; i < I.abl_scales.size() * sizeof(float); ++i) { h ^= q[i]; h *= 1099511628211ull; }
+            const uint8_t fl[2] = {(uint8_t) I.abl_pl.pre_norm, (uint8_t) I.abl_pl.norm_preserve};
+            for (uint8_t b : fl) { h ^= b; h *= 1099511628211ull; }
         }
         const float sc = I.abl_scale == 0.0f ? 0.0f : I.abl_scale;
         uint32_t sb = 0;
@@ -22259,10 +22543,16 @@ std::string Model::ctrl_tag(bool ablated, bool lora_on) const {
     if (!m) return std::string();
     // The ablate tag is reproduced by slot_identity_for(ablated, ...) - callers compare full identities.
     std::string a;
-    if (ablated && !m->abl_on.empty()) {
+    if (ablated && !lora_on && !m->abl_on.empty()) {
         uint64_t h = 14695981039346656037ull;
         const uint8_t* p = reinterpret_cast<const uint8_t*>(m->abl_dir.data());
         for (size_t i = 0; i < m->abl_dir.size() * sizeof(float); ++i) { h ^= p[i]; h *= 1099511628211ull; }
+        if (m->abl_per_layer) {
+            const uint8_t* q = reinterpret_cast<const uint8_t*>(m->abl_scales.data());
+            for (size_t i = 0; i < m->abl_scales.size() * sizeof(float); ++i) { h ^= q[i]; h *= 1099511628211ull; }
+            const uint8_t fl[2] = {(uint8_t) m->abl_pl.pre_norm, (uint8_t) m->abl_pl.norm_preserve};
+            for (uint8_t b : fl) { h ^= b; h *= 1099511628211ull; }
+        }
         const float sc = m->abl_scale == 0.0f ? 0.0f : m->abl_scale;
         uint32_t sb = 0;
         std::memcpy(&sb, &sc, 4);
@@ -22316,6 +22606,10 @@ uint64_t Model::slot_bytes(int64_t n, int64_t keep) const {
 
 uint64_t Model::slot_save(const std::vector<int>& toks, int64_t keep, std::vector<uint8_t>& out, std::string& err) {
     Impl& I = *m;
+    if (!I.imgs.empty()) {
+        err = "pictures are not kept in slots";
+        return 0;
+    }
     const int64_t n = (int64_t) toks.size(), R = I.ring;
     if (n <= 0 || n > I.end) {
         err = n <= 0 ? "no conversation" : "the tokens go past the caches";
@@ -23138,6 +23432,7 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
 void Model::set_images(std::vector<Image> images) {
     m->mtp_settle();   // (a queued MTP pass may still read the pictures' rows)
     m->imgs = std::move(images);
+    for (auto& gp : m->G) gp.rp = nullptr;   // (the next window's upload sets it again)
 }
 const Stats& Model::stats() const { return m->st; }
 std::vector<unsigned long long> Model::fetch_hits() const {

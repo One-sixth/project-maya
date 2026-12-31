@@ -598,7 +598,7 @@ bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
 }
 
 // the pictures' spans in ids: the start of image token, its image tokens ((height / 32) * (width / 32 + 1) of them),
-// the end of image token - and no image token outside one; their rows for those that end at or after position `from`
+// the end of image token - and no image token outside one; all of them, their rows for those that end at or after `from`
 // (the others' positions are the state's already)
 bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector<int>& ids, size_t from,
                   std::vector<hy4::Model::Image>& out, std::string& err) {
@@ -631,13 +631,14 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
             }
             covered[(size_t) k] = 1;
         }
-        if (q.start + n > (long long) from) {
-            hy4::Model::Image im;
-            im.start = q.start;
-            if (!m.encode_image(q.rgb.data(), q.width, q.height, im.rows, err)) return false;
-            out.push_back(std::move(im));
-        }
+        hy4::Model::Image im;
+        im.start = q.start;
+        im.gh = q.height / vg->factor();
+        im.gw = q.width / vg->factor() + 1;
+        if (q.start + n > (long long) from && !m.encode_image(q.rgb.data(), q.width, q.height, im.rows, err)) return false;
+        out.push_back(std::move(im));
     }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
     for (size_t k = 0; k < ids.size(); ++k)
         if (ids[k] == vg->image_token && !covered[k]) {
             err = "an image token at " + std::to_string(k) + " without its picture";
@@ -2046,8 +2047,9 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
     bool&              ok     = cs.ok;
     bool&              cancel = cs.cancel;
         t0 = now() * 1e3;
-        const bool want_abl = m.ablate_loaded() && (r.ablate >= 0 ? r.ablate != 0 : abl_default);
-        const bool want_lora = m.lora_loaded() && (r.lora >= 0 ? r.lora != 0 : lora_default);
+        const bool want_lora_e = m.lora_loaded() && (r.lora >= 0 ? r.lora != 0 : lora_default);
+        const bool want_abl = m.ablate_loaded() && !want_lora_e && (r.ablate >= 0 ? r.ablate != 0 : abl_default);
+        const bool want_lora = want_lora_e;
         const bool ctrl_changed = (m.ablate_loaded() && !state.empty() && want_abl != cs.ablated) ||
                                   (m.lora_loaded() && !state.empty() && want_lora != cs.lora);
         // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
