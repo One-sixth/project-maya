@@ -20,6 +20,7 @@
 
 #include "hy4_vision.hpp"
 #include "hy4_kv_store.hpp"
+#include "hy4_picture_pos.hpp"
 
 namespace hy4 {
 
@@ -303,8 +304,10 @@ public:
     /// slot holds a window for (the last one, or back to n - keep + 512) then gives what it would have without the
     /// switch.  A load that fails after writing any row leaves the model empty (end 0).  0 / false: err says why.
     /// (KV streaming and KV spill: the rows by position as well - from pinned memory and the drive, back into both)
-    uint64_t slot_save(const std::vector<int>& toks, int64_t keep, std::vector<uint8_t>& out, std::string& err);
-    bool slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks, int64_t& keep, std::string& err);
+    uint64_t slot_save(const std::vector<int>& toks, int64_t keep, std::vector<uint8_t>& out, std::string& err,
+                       const std::vector<hy4::PictureSpan>& spans = {});
+    bool slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks, int64_t& keep, std::string& err,
+                   std::vector<hy4::PictureSpan>* spans_out = nullptr);
     /// The engine and the model a slot is for: the version, the geometry, the rows' format, the MTP block, the pack's
     /// files and sizes (a slot of another is refused)
     std::string slot_identity() const;
@@ -336,7 +339,8 @@ public:
     /// RAM weak (latent-only) checkpoints: tokens/pics/tag metadata pointing at rows
     /// the live rings still hold.  No row bytes are copied.
     void weak_capture(const std::vector<int32_t>& tokens,
-                      const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish);
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish,
+                      const std::vector<hy4::PictureSpan>& spans = {});
     size_t weak_admit(const int32_t* ids, size_t n_ids,
                       const std::vector<std::pair<int64_t, uint64_t>>& pics);
     /// (M8 opt-in) SWA tail mode B + bounded replay + in-RAM SWA snapshot ring.
@@ -347,9 +351,24 @@ public:
     void set_swa_replay(int64_t lo, int64_t hi);
     static int64_t swa_replay_tokens();
     void swa_snap_capture(const int32_t* toks, int64_t pos,
-                          const std::vector<std::pair<int64_t, uint64_t>>& pics);
+                          const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                          const std::vector<hy4::PictureSpan>& spans = {});
     bool swa_snap_hit(const int* ids, size_t n_ids, int64_t N,
-                      const std::vector<std::pair<int64_t, uint64_t>>& pics);
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                      const std::vector<hy4::PictureSpan>& spans = {});
+    /// Process-wide in-RAM short-sequence snapshots: the complete slot_save-format buffer
+    /// (indexed lat/pool/ivg + SWA tail + hring + M-RoPE spans), pinned in host RAM and
+    /// never written to disk.  short_snap_capture is called at prompt/finish拍点;
+    /// short_snap_admit restores the longest matching strict prefix into the live slot.
+    static int short_snap_n();
+    static int short_snap_tok();
+    void short_snap_capture(const int32_t* toks, int64_t pos,
+                            const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                            const std::vector<hy4::PictureSpan>& spans);
+    bool short_snap_admit(const int* ids, size_t n_ids,
+                          const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                          const std::vector<hy4::PictureSpan>& spans,
+                          int64_t floor, int64_t& out_from, bool& poisoned);
     /// Refusal ablation per conversation (Options::ablate): ablate_loaded() whether a direction is loaded;
     /// set_ablate(on) switches the bound conversation's passes; ablating() returns the bound conversation's setting.
     bool ablate_loaded() const;
@@ -371,7 +390,7 @@ public:
     /// slot < 0 means the currently bound slot (--parallel N binds slot i before prefill_step).
     bool ctrl_begin_request(int slot, bool ablated, bool lora_on);
     /// A slot's bytes for n positions keeping `keep` ring rows
-    uint64_t slot_bytes(int64_t n, int64_t keep) const;
+    uint64_t slot_bytes(int64_t n, int64_t keep, size_t n_spans = 0) const;
     /// The ring's rows (a slot keeps at most this many)
     int64_t ring_rows() const;
     /// The positions processed so far (the next forward's pos0 when continuing)
@@ -460,6 +479,7 @@ public:
         int64_t start = 0;
         std::vector<float> rows;   // (empty: a picture the caches hold already - its place still turns what follows)
         int gh = 0, gw = 0;        // its rows of image tokens, the tokens a row (the newline counted): hy4_picture_pos.hpp
+        uint64_t hash = 0;         // pixels hash (identity only; empty rows still turn what follows)
     };
     const VisionGeo* vision() const;
     /// Where a picture's room comes from: "chunk" - lent by the head GPU's prompt buffers (idle while a picture is

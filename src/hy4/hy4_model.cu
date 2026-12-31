@@ -1928,6 +1928,7 @@ struct Model::Impl {
         std::string ctrl_tag;
         std::vector<int> tokens;
         std::vector<std::pair<int64_t, uint64_t>> pics;
+        std::vector<hy4::PictureSpan> spans;
     };
     std::vector<std::vector<WeakCkpt>> weak_by_slot_;
     std::vector<uint64_t> weak_epoch_;
@@ -2029,6 +2030,15 @@ struct Model::Impl {
         return t;
     }
     std::vector<hy4::SwaSnap> swa_snap_;      // size N; rows point into swa_snap_base_
+    // Process-wide pinned in-RAM short-sequence snapshots (never on disk): each slot holds
+    // a complete slot_save-format buffer (indexed + SWA + hring + M-RoPE spans).
+    std::vector<hy4::ShortSnap> short_snap_;
+    uint8_t* short_snap_base_ = nullptr;
+    size_t short_snap_stride_ = 0;
+    std::mutex short_snap_mu_;
+    uint64_t short_snap_clock_ = 0;
+    bool short_snap_disabled_ = false;
+    bool short_snap_ready() const { return short_snap_base_ != nullptr && !short_snap_.empty(); }
     uint8_t* swa_snap_base_ = nullptr;        // cudaMallocHost(N * stride)
     size_t swa_snap_stride_ = 0;              // n_swa_layers * tok * kv_rb
     std::mutex swa_snap_mu_;
@@ -2065,17 +2075,34 @@ struct Model::Impl {
                      n, stride / (1024 * 1024), nl, tok);
         return true;
     }
+    // A restored conversation's M-RoPE spans (empty rows: its image KV is already in the caches).
+    // picture_pos only reads start/gh/gw, so empty rows rebuild the same rotation coordinates;
+    // clear gp.rp so the draft/TP graph keys rebuild against the restored spans.
+    void restore_spans(const std::vector<hy4::PictureSpan>& spans) {
+        mtp_settle();
+        imgs.clear();
+        for (const auto& sp : spans) {
+            Model::Image im;
+            im.start = sp.start;
+            im.gh = sp.gh;
+            im.gw = sp.gw;
+            im.hash = sp.hash;
+            imgs.push_back(std::move(im));
+        }
+        rp_T = 0;
+        for (Gpu& gp : G) gp.rp = nullptr;
+    }
     // Capture the current slot's SWA rows into the least-recently-used ring slot.
     // Called at 16K/prompt/finish boundaries on the main thread, slot already bound.
     void swa_snap_capture_impl(const int32_t* toks, int64_t pos,
                                const std::vector<std::pair<int64_t, uint64_t>>& pics,
-                               const std::string& ctrl_tag) {
+                               const std::string& ctrl_tag,
+                               const std::vector<hy4::PictureSpan>& spans = {}) {
         if (!swa_snap_ensure()) return;
         // `pos`/`toks` come from the拍点 (weak_capture's n/tokens), i.e. the 16K
         // boundary or prompt boundary - the same (hash,N) a disk restore will
         // query.  Using I.end/I.tokens here would key a different position.
         if (!toks || pos <= 0 || pos > end) return;
-        if (!imgs.empty()) return;   // picture spans are not serialized in a slot/SWA snapshot
         const int64_t R = ring, lo = std::max<int64_t>(ring_lo, pos - R);
         const int64_t back = std::max<int64_t>(g.n_swa, g.ix_kpool) - 1;
         const int tok = swa_snap_tok();
@@ -2086,10 +2113,16 @@ struct Model::Impl {
         // (vision guard) only pictures strictly before pos matter to this window
         std::vector<std::pair<int64_t, uint64_t>> snap_pics;
         for (const auto& p : pics) if (p.first >= 0 && p.first < pos) snap_pics.push_back(p);
+        std::vector<hy4::PictureSpan> snap_spans;
+        for (const auto& sp : spans) if (sp.start >= 0 && sp.start < pos) snap_spans.push_back(sp);
+        if (snap_pics.size() != snap_spans.size()) return;   // spans and pics must describe the same pictures
+        for (size_t i = 0; i < snap_pics.size(); ++i)
+            if (snap_pics[i].first != snap_spans[i].start || snap_pics[i].second != snap_spans[i].hash) return;
         const size_t kvb = kv_rb();
         std::lock_guard<std::mutex> lk(swa_snap_mu_);
-        for (hy4::SwaSnap& s : swa_snap_)   // dedupe: same sequence+position+keep+pics+tag
-            if (s.at == pos && s.h == h && s.keep == keep && s.pics == snap_pics && s.ctrl_tag == ctag) {
+        for (hy4::SwaSnap& s : swa_snap_)   // dedupe: same sequence+position+keep+pics+spans+tag
+            if (s.at == pos && s.h == h && s.keep == keep && s.pics == snap_pics &&
+                s.spans == snap_spans && s.ctrl_tag == ctag) {
                 s.used = ++swa_snap_clock_; return;
             }
         size_t v = 0;
@@ -2116,7 +2149,8 @@ struct Model::Impl {
             cudaSetDevice(G[(size_t) l.gpu].dev);
             cudaStreamSynchronize(G[(size_t) l.gpu].s);
         }
-        dst.h = h; dst.at = pos; dst.keep = keep; dst.pics = std::move(snap_pics); dst.used = ++swa_snap_clock_;
+        dst.h = h; dst.at = pos; dst.keep = keep; dst.pics = std::move(snap_pics);
+        dst.spans = std::move(snap_spans); dst.used = ++swa_snap_clock_;
         dst.ctrl_tag = ctrl_tag;
     }
     // Try to satisfy a disk-restored checkpoint N from the ring.  Must be called
@@ -2124,20 +2158,25 @@ struct Model::Impl {
     // hit: scatter the SWA rows back, set cursors like slot_load, return true.
     bool swa_snap_hit_impl(const int* ids, size_t n_ids, int64_t N,
                            const std::vector<std::pair<int64_t, uint64_t>>& pics,
-                           const std::string& ctrl_tag) {
+                           const std::string& ctrl_tag,
+                           const std::vector<hy4::PictureSpan>& spans = {}) {
         if (!swa_snap_ready() || !ids || N <= 0 || n_ids < (size_t) N) return false;
-        if (!imgs.empty()) return false;   // a picture conversation cannot resume without its spans
         const uint64_t h = hy4::snap_hash(ids, N);
         const std::string ctag = ctrl_tag;
         const int64_t back = std::max<int64_t>(g.n_swa, g.ix_kpool) - 1;
         std::vector<std::pair<int64_t, uint64_t>> want;
         for (const auto& p : pics) if (p.first >= 0 && p.first < N) want.push_back(p);
+        std::vector<hy4::PictureSpan> want_spans;
+        for (const auto& sp : spans) if (sp.start >= 0 && sp.start < N) want_spans.push_back(sp);
+        if (want.size() != want_spans.size()) return false;
+        for (size_t i = 0; i < want.size(); ++i)
+            if (want[i].first != want_spans[i].start || want[i].second != want_spans[i].hash) return false;
         std::lock_guard<std::mutex> lk(swa_snap_mu_);
         size_t best = swa_snap_.size();
         for (size_t i = 0; i < swa_snap_.size(); ++i) {
             const hy4::SwaSnap& s = swa_snap_[i];
-            // (vision/control-vector guard) same token hash is NOT enough
-            if (s.at == N && s.h == h && s.pics == want && s.ctrl_tag == ctag &&
+            // (vision/M-RoPE/control-vector guard) same token hash is NOT enough
+            if (s.at == N && s.h == h && s.pics == want && s.spans == want_spans && s.ctrl_tag == ctag &&
                 s.keep >= std::min<int64_t>(N, back + 1)) { best = i; break; }
         }
         if (best == swa_snap_.size()) return false;
@@ -2159,6 +2198,7 @@ struct Model::Impl {
         tokens.assign(ids, ids + (size_t) N);
         end = N;
         ring_lo = N - src.keep;
+        restore_spans(src.spans);
         weak_after_restore(N);   // hring single-row resume floor (store on)
         src.used = ++swa_snap_clock_;
         return true;
@@ -2496,7 +2536,8 @@ struct Model::Impl {
     int* h_pos = nullptr;                // pinned [3][Tc]: pos, lo, nk
 
     ~Impl() {
-        lend_stop();   // (HY4_LEND: its copiers, before the streams, h_stage and HY4_PSTREAM's copies go)
+        lend_stop();
+        if (short_snap_base_) cudaFreeHost(short_snap_base_);   // (HY4_LEND: its copiers, before the streams, h_stage and HY4_PSTREAM's copies go)
         if (ps.on) {
             const char* v = std::getenv("HY4_PSTREAM_VERIFY");
             if (v && std::atoi(v) != 0) ps_verify();
@@ -22450,6 +22491,7 @@ int64_t Model::restore(const int* ids, int64_t upto, std::string& err) { return 
 // saved (the members' are the same: the same sums feed every one) and a load writes every member's.
 namespace {
 constexpr uint64_t kHy4SlotMagic = 0x31544f4c53345948ull;   // "HY4SLOT1"
+constexpr uint64_t kHy4Slot2Magic = 0x32544f4c53345948ull;  // "HY4SLOT2": + M-RoPE span tail block
 }
 
 int64_t Model::ring_rows() const { return m->ring; }
@@ -22464,12 +22506,167 @@ static std::string kv_store_ctrl_tag(const Model& m) {
 void Model::set_swa_replay(int64_t lo, int64_t hi) { m->set_swa_replay(lo, hi); }
 int64_t Model::swa_replay_tokens() { return Impl::swa_replay_tokens(); }
 void Model::swa_snap_capture(const int32_t* toks, int64_t pos,
-                             const std::vector<std::pair<int64_t, uint64_t>>& pics) {
-    m->swa_snap_capture_impl(toks, pos, pics, kv_store_ctrl_tag(*this));
+                             const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                             const std::vector<hy4::PictureSpan>& spans) {
+    m->swa_snap_capture_impl(toks, pos, pics, kv_store_ctrl_tag(*this), spans);
 }
 bool Model::swa_snap_hit(const int* ids, size_t n_ids, int64_t N,
-                         const std::vector<std::pair<int64_t, uint64_t>>& pics) {
-    return m->swa_snap_hit_impl(ids, n_ids, N, pics, kv_store_ctrl_tag(*this));
+                         const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                         const std::vector<hy4::PictureSpan>& spans) {
+    return m->swa_snap_hit_impl(ids, n_ids, N, pics, kv_store_ctrl_tag(*this), spans);
+}
+
+int Model::short_snap_n() {
+    const char* v = std::getenv("MAYA_HY4_SHORT_SNAP_N");
+    int x = v && *v ? std::atoi(v) : 0;
+    return x > 0 ? std::min(x, 64) : 0;
+}
+int Model::short_snap_tok() {
+    const char* v = std::getenv("MAYA_HY4_SHORT_SNAP_TOK");
+    int x = v && *v ? std::atoi(v) : 8192;
+    return x > 0 ? std::min(x, 16384) : 8192;
+}
+static int64_t short_snap_min_tok() {
+    const char* v = std::getenv("MAYA_HY4_SHORT_SNAP_MIN");
+    int x = v && *v ? std::atoi(v) : 512;
+    return x > 0 ? (int64_t) x : 512;
+}
+// Capture a complete short-sequence slot into the process-wide pinned ring.  Called at
+// prompt/finish拍点 on the main thread with the slot already bound; nothing touches disk.
+void Model::short_snap_capture(const int32_t* toks, int64_t pos,
+                               const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                               const std::vector<hy4::PictureSpan>& spans) {
+    const int n = short_snap_n();
+    if (n <= 0 || !toks || pos < short_snap_min_tok() || pos > short_snap_tok()) return;
+    Impl& I = *m;
+    if (I.short_snap_disabled_) return;
+    if (pos > I.end || (int64_t) I.tokens.size() < pos || pos > I.ring) return;
+    std::vector<std::pair<int64_t, uint64_t>> snap_pics;
+    std::vector<hy4::PictureSpan> snap_spans;
+    for (const auto& p : pics) if (p.first >= 0 && p.first < pos) snap_pics.push_back(p);
+    for (const auto& sp : spans) if (sp.start >= 0 && sp.start < pos) snap_spans.push_back(sp);
+    if (snap_spans.size() > 32 || snap_pics.size() != snap_spans.size()) return;
+    for (size_t i = 0; i < snap_pics.size(); ++i)
+        if (snap_pics[i].first != snap_spans[i].start || snap_pics[i].second != snap_spans[i].hash) return;
+    const int64_t kept = std::min({pos, (int64_t) I.ring, pos - std::max<int64_t>(0, I.ring_lo)});
+    const int64_t back = std::max<int64_t>(I.g.n_swa, I.g.ix_kpool);
+    if (kept < std::min(pos, back)) return;
+    if (!I.short_snap_ready()) {
+        std::lock_guard<std::mutex> lk(I.short_snap_mu_);
+        if (!I.short_snap_ready()) {
+            const int tok = short_snap_tok();
+            const size_t stride = slot_bytes(tok, std::min<int64_t>(tok, I.ring), 32);
+            void* base = nullptr;
+            if (cudaHostAlloc(&base, (size_t) n * stride, cudaHostAllocPortable) != cudaSuccess) {
+                std::fprintf(stderr, "hy4 short snap: pin of %d x %zu MiB failed - ring disabled\n",
+                             n, stride / (1024 * 1024));
+                I.short_snap_disabled_ = true;
+                return;
+            }
+            I.short_snap_base_ = (uint8_t*) base;
+            I.short_snap_stride_ = stride;
+            I.short_snap_.assign((size_t) n, hy4::ShortSnap{});
+            for (size_t i = 0; i < I.short_snap_.size(); ++i)
+                I.short_snap_[(size_t) i].rows = I.short_snap_base_ + i * stride;
+            std::fprintf(stderr, "hy4 short snap: in-RAM ring on - %d slots x %zu MiB (pinned, no disk)\n",
+                         n, stride / (1024 * 1024));
+        }
+    }
+    const size_t stride = I.short_snap_stride_;
+    const uint64_t h = hy4::snap_hash(toks, pos);
+    const std::string ctag = kv_store_ctrl_tag(*this);
+    std::vector<int> seq(toks, toks + (size_t) pos);
+    std::vector<uint8_t> buf;
+    std::string err;
+    if (!slot_save(seq, kept, buf, err, snap_spans) || buf.size() > stride) return;
+    std::lock_guard<std::mutex> lk(I.short_snap_mu_);
+    for (hy4::ShortSnap& s : I.short_snap_)
+        if (s.at == pos && s.h == h && s.keep == kept && s.bytes == buf.size() &&
+            s.pics == snap_pics && s.spans == snap_spans && s.ctrl_tag == ctag) {
+            s.used = ++I.short_snap_clock_;
+            return;
+        }
+    size_t v = 0;
+    for (size_t i = 1; i < I.short_snap_.size(); ++i)
+        if (I.short_snap_[i].used < I.short_snap_[v].used) v = i;
+    hy4::ShortSnap& dst = I.short_snap_[v];
+    std::memcpy(dst.rows, buf.data(), buf.size());
+    dst.h = h; dst.at = pos; dst.keep = kept; dst.bytes = buf.size();
+    dst.pics = std::move(snap_pics); dst.spans = std::move(snap_spans);
+    dst.ctrl_tag = ctag; dst.used = ++I.short_snap_clock_;
+    std::fprintf(stderr, "hy4 short snap: captured at %lld (keep %lld, pics %zu)\n",
+                 (long long) pos, (long long) kept, dst.pics.size());
+}
+// Restore the longest matching strict prefix from the pinned in-RAM short ring into the
+// live slot (via slot_load, so every GPU row goes through the verified scatter path).
+bool Model::short_snap_admit(const int* ids, size_t n_ids,
+                             const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                             const std::vector<hy4::PictureSpan>& spans,
+                             int64_t floor, int64_t& out_from, bool& poisoned) {
+    out_from = 0;
+    poisoned = false;
+    Impl& I = *m;
+    if (!I.short_snap_ready() || !ids || n_ids < 2) return false;
+    const std::string ctag = kv_store_ctrl_tag(*this);
+    size_t best = I.short_snap_.size();
+    int64_t best_at = 0;
+    {
+        std::lock_guard<std::mutex> lk(I.short_snap_mu_);
+        for (size_t i = 0; i < I.short_snap_.size(); ++i) {
+            const hy4::ShortSnap& s = I.short_snap_[i];
+            if (s.at <= floor || (size_t) s.at >= n_ids || s.at <= best_at || !s.bytes) continue;
+            if (s.h != hy4::snap_hash(ids, s.at) || s.ctrl_tag != ctag) continue;
+            std::vector<std::pair<int64_t, uint64_t>> want_pics;
+            std::vector<hy4::PictureSpan> want_spans;
+            for (const auto& p : pics) if (p.first >= 0 && p.first < s.at) want_pics.push_back(p);
+            for (const auto& sp : spans) if (sp.start >= 0 && sp.start < s.at) want_spans.push_back(sp);
+            if (s.pics != want_pics || s.spans != want_spans) continue;
+            best = i; best_at = s.at;
+        }
+    }
+    if (best == I.short_snap_.size()) return false;
+    std::vector<uint8_t> buf(I.short_snap_[best].bytes);
+    {
+        std::lock_guard<std::mutex> lk(I.short_snap_mu_);
+        std::memcpy(buf.data(), I.short_snap_[best].rows, buf.size());
+    }
+    // Cheap local sanity before touching any GPU row: head and tail magic must agree.
+    uint64_t head = 0, tail = 0;
+    if (buf.size() < 32) return false;
+    std::memcpy(&head, buf.data(), 8);
+    std::memcpy(&tail, buf.data() + buf.size() - 8, 8);
+    if (head != tail || (head != kHy4SlotMagic && head != kHy4Slot2Magic)) return false;
+    std::vector<std::pair<int64_t, uint64_t>> want_pics;
+    std::vector<hy4::PictureSpan> want_spans;
+    for (const auto& p : pics) if (p.first >= 0 && p.first < best_at) want_pics.push_back(p);
+    for (const auto& sp : spans) if (sp.start >= 0 && sp.start < best_at) want_spans.push_back(sp);
+    std::vector<int> toks;
+    int64_t keep = 0;
+    std::vector<hy4::PictureSpan> got;
+    std::string err;
+    if (!slot_load(buf.data(), buf.size(), toks, keep, err, &got)) {
+        poisoned = true;   // slot_load may already have scattered rows; caller must reset
+        return false;
+    }
+    if ((int64_t) toks.size() != best_at || got != want_spans ||
+        !std::equal(ids, ids + (size_t) best_at, toks.begin())) {
+        poisoned = true;   // slot_load already rewrote the live slot
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(I.short_snap_mu_);
+        I.short_snap_[best].used = ++I.short_snap_clock_;
+    }
+    out_from = best_at;
+    return true;
+}
+
+// Static vision-position mode for cache identity: the same env test rp_on() uses, but
+// without consulting the current bound conversation's imgs (which would flip identity on
+// every text/picture turn and invalidate or reject valid slots).
+static bool rp_on_env() {
+    static const bool on = !(std::getenv("HY4_PICTURE_POS") && std::atoi(std::getenv("HY4_PICTURE_POS")) == 0);
+    return on;
 }
 
 std::string Model::slot_identity_for(bool ablated, bool lora_on) const {
@@ -22485,7 +22682,7 @@ std::string Model::slot_identity_for(bool ablated, bool lora_on) const {
                      //  F32-indexer caches cannot be hit at the new 2B row width)
                      (I.ix_f16() && !I.kv_8bit() ? "#i16" : std::string()) +
                      " mtp=" + (I.M.mtp ? "1" : "0") +
-                     (I.o.vision ? " pics=mrope" : "");   // (kept before pictures had rows and columns: not taken back)
+                     (I.o.vision ? (rp_on_env() ? " pics=mrope" : " pics=text") : "");
     std::vector<std::pair<std::string, uintmax_t>> files;
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(I.pk.dir, ec))
@@ -22589,7 +22786,7 @@ bool Model::ctrl_begin_request(int slot, bool ablated, bool lora_on) {
     return m->ctrl_begin_request(slot, ablated, lora_on);
 }
 
-uint64_t Model::slot_bytes(int64_t n, int64_t keep) const {
+uint64_t Model::slot_bytes(int64_t n, int64_t keep, size_t n_spans) const {
     const Impl& I = *m;
     const uint64_t kvb = I.kv_rb(), pb = I.pool_b(), D = (uint64_t) I.g.ix_dim, kp = (uint64_t) I.g.ix_kpool;
     uint64_t b = 8 * 6 + slot_identity().size() + 4 * (uint64_t) n;   // (the two magics, four sizes; the tokens)
@@ -22601,15 +22798,27 @@ uint64_t Model::slot_bytes(int64_t n, int64_t keep) const {
     for (int il = 0; il < I.g.n_layer; ++il) layer(I.tp > 1 ? I.TL[0][(size_t) il] : I.L[(size_t) il]);
     if (I.M.mtp) layer(I.M);
     if (I.hring) b += 8 + (uint64_t) keep * (uint64_t) I.g.n_embd * 4;
+    if (n_spans) b += 8 + 24 * (uint64_t) n_spans;   // count + (start, gh, gw, hash) per M-RoPE span
     return b;
 }
 
-uint64_t Model::slot_save(const std::vector<int>& toks, int64_t keep, std::vector<uint8_t>& out, std::string& err) {
+uint64_t Model::slot_save(const std::vector<int>& toks, int64_t keep, std::vector<uint8_t>& out, std::string& err,
+                          const std::vector<hy4::PictureSpan>& spans) {
     Impl& I = *m;
-    if (!I.imgs.empty()) {
-        err = "pictures are not kept in slots";
+    if (spans.size() > 4096) {
+        err = "too many picture spans for a slot";
         return 0;
     }
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto& sp = spans[i];
+        if (sp.start < 0 || sp.gh <= 0 || sp.gw <= 0 ||
+            (int64_t) sp.gh * (int64_t) sp.gw > (int64_t) toks.size() - sp.start ||
+            (i && sp.start <= spans[i - 1].start)) {
+            err = "invalid picture spans for a slot";
+            return 0;
+        }
+    }
+    const uint64_t magic = spans.empty() ? kHy4SlotMagic : kHy4Slot2Magic;
     const int64_t n = (int64_t) toks.size(), R = I.ring;
     if (n <= 0 || n > I.end) {
         err = n <= 0 ? "no conversation" : "the tokens go past the caches";
@@ -22636,13 +22845,13 @@ uint64_t Model::slot_save(const std::vector<int>& toks, int64_t keep, std::vecto
         }
     }
     const std::string id = slot_identity();
-    out.assign(slot_bytes(n, keep), 0);
+    out.assign(slot_bytes(n, keep, spans.size()), 0);
     size_t off = 0;
     auto put = [&](uint64_t v) {
         std::memcpy(out.data() + off, &v, 8);
         off += 8;
     };
-    put(kHy4SlotMagic);
+    put(magic);
     put(id.size());
     std::memcpy(out.data() + off, id.data(), id.size());
     off += id.size();
@@ -22728,7 +22937,18 @@ uint64_t Model::slot_save(const std::vector<int>& toks, int64_t keep, std::vecto
         out.clear();
         return 0;
     }
-    put(kHy4SlotMagic);
+    if (!spans.empty()) {
+        put((uint64_t) spans.size());
+        for (const auto& sp : spans) {
+            const int64_t st = sp.start;
+            const int32_t gh = sp.gh, gw = sp.gw;
+            std::memcpy(out.data() + off, &st, 8); off += 8;
+            std::memcpy(out.data() + off, &gh, 4); off += 4;
+            std::memcpy(out.data() + off, &gw, 4); off += 4;
+            put(sp.hash);
+        }
+    }
+    put(magic);
     if (off != out.size()) {
         err = "the slot's size is not its plan's (a bug)";
         out.clear();
@@ -22737,7 +22957,8 @@ uint64_t Model::slot_save(const std::vector<int>& toks, int64_t keep, std::vecto
     return out.size();
 }
 
-bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks, int64_t& keep, std::string& err) {
+bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks, int64_t& keep, std::string& err,
+                      std::vector<hy4::PictureSpan>* spans_out) {
     Impl& I = *m;
     size_t off = 0;
     auto get = [&](uint64_t& v) {
@@ -22747,7 +22968,8 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         return true;
     };
     uint64_t magic = 0, idn = 0, n = 0, kp_ = 0, md = 0;
-    if (!get(magic) || magic != kHy4SlotMagic || !get(idn) || idn == 0 || idn > (1u << 20) || off + idn > bytes) {
+    if (!get(magic) || (magic != kHy4SlotMagic && magic != kHy4Slot2Magic) || !get(idn) || idn == 0 ||
+        idn > (1u << 20) || off + idn > bytes) {
         err = "not a maya-hy4 slot";
         return false;
     }
@@ -22768,7 +22990,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         return false;
     }
     keep = (int64_t) kp_;
-    if (bytes != slot_bytes((int64_t) n, keep)) {
+    if (magic == kHy4SlotMagic && bytes != slot_bytes((int64_t) n, keep, 0)) {
         err = "a slot of the wrong size";
         return false;
     }
@@ -22893,8 +23115,27 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             off += (size_t) b;
         }
     }
+    std::vector<hy4::PictureSpan> got_spans;
+    if (ok && magic == kHy4Slot2Magic) {
+        uint64_t ns = 0;
+        if (!get(ns) || ns > 4096 || off + 24 * (size_t) ns + 8 > bytes) ok = false;
+        if (ok) for (uint64_t i = 0; i < ns && ok; ++i) {
+            hy4::PictureSpan sp;
+            uint64_t st = 0, hh = 0; uint32_t gh = 0, gw = 0;
+            if (!get(st) || off + 8 > bytes) { ok = false; break; }
+            std::memcpy(&gh, data + off, 4); off += 4;
+            std::memcpy(&gw, data + off, 4); off += 4;
+            if (!get(hh)) { ok = false; break; }
+            sp.start = (int64_t) st; sp.gh = (int) gh; sp.gw = (int) gw; sp.hash = hh;
+            if (sp.gh <= 0 || sp.gw <= 0 || sp.start < 0 || sp.start >= N ||
+                (int64_t) sp.gh * (int64_t) sp.gw > N - sp.start ||
+                (!got_spans.empty() && sp.start <= got_spans.back().start)) { ok = false; break; }
+            got_spans.push_back(sp);
+        }
+        if (ok && bytes != slot_bytes(N, keep, got_spans.size())) ok = false;
+    }
     uint64_t tail = 0;
-    if (ok && (!get(tail) || tail != kHy4SlotMagic || off != bytes)) ok = false;
+    if (ok && (!get(tail) || tail != magic || off != bytes)) ok = false;
     if (ok)
         for (Gpu& gp : I.G) {
             cudaSetDevice(gp.dev);
@@ -22918,6 +23159,8 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     I.tokens = toks;
     I.end = N;
     I.ring_lo = N - keep;
+    I.restore_spans(got_spans);
+    if (spans_out) *spans_out = std::move(got_spans);
     I.mtp_done = (int64_t) md;
     I.mtp_apos = -1;
     I.mtp_atok = -1;
@@ -24324,7 +24567,8 @@ bool Model::kv_store_restore(const std::string& root, const std::string& rid,
 }
 
 void Model::weak_capture(const std::vector<int32_t>& tokens,
-                         const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish) {
+                         const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish,
+                         const std::vector<hy4::PictureSpan>& spans) {
     if (!kv_store_enabled()) return;
     Impl& I = *m;
     I.weak_slots();
@@ -24334,9 +24578,17 @@ void Model::weak_capture(const std::vector<int32_t>& tokens,
     const uint64_t epoch = I.weak_epoch_[(size_t) s];
     const uint64_t hash = snap_hash(tokens.data(), (int64_t) n);
     const std::string ctag = kv_store_ctrl_tag(*this);
+    std::vector<std::pair<int64_t, uint64_t>> want_pics;
+    std::vector<hy4::PictureSpan> want_spans;
+    for (const auto& p : pics) if (p.first >= 0 && (size_t) p.first < n) want_pics.push_back(p);
+    for (const auto& sp : spans) if (sp.start >= 0 && (size_t) sp.start < n) want_spans.push_back(sp);
+    if (want_pics.size() != want_spans.size()) return;   // spans and pics must describe the same pictures
+    for (size_t i = 0; i < want_pics.size(); ++i)
+        if (want_pics[i].first != want_spans[i].start || want_pics[i].second != want_spans[i].hash) return;
     std::vector<Impl::WeakCkpt>& q = I.weak_by_slot_[(size_t) s];
     for (const Impl::WeakCkpt& w : q)
-        if (w.at == (int64_t) n && w.hash == hash && w.epoch == epoch && w.ctrl_tag == ctag) return;   // dedupe
+        if (w.at == (int64_t) n && w.hash == hash && w.epoch == epoch && w.ctrl_tag == ctag &&
+            w.pics == want_pics && w.spans == want_spans) return;   // dedupe
     Impl::WeakCkpt w;
     w.at = (int64_t) n;
     w.hash = hash;
@@ -24347,8 +24599,8 @@ void Model::weak_capture(const std::vector<int32_t>& tokens,
     w.keep = (int64_t) std::min({n, (size_t) I.ring, n - std::min(n, (size_t) std::max<int64_t>(0, I.ring_lo))});
     if (w.keep < (int64_t) std::min(n, back)) return;   // no resumable window at this point
     w.tokens.assign(tokens.begin(), tokens.begin() + (long) n);
-    for (const auto& p : pics)
-        if (p.first >= 0 && (size_t) p.first < n) w.pics.push_back(p);
+    w.pics = want_pics;
+    w.spans = want_spans;
     (void) finish;   // kept in the API: a finish tail is the caller's boundary marker
     q.push_back(std::move(w));
     size_t cap = 16;
@@ -24362,7 +24614,7 @@ void Model::weak_capture(const std::vector<int32_t>& tokens,
     // (B3b opt-in) every weak拍点 (16K/prompt/finish) also captures an SWA snapshot
     // keyed by the SAME (hash, n) the weak point uses, so a disk restore of that n can
     // look it up.  The ring is gated by MAYA_HY4_SWA_SNAP_N>0 (no-op otherwise).
-    m->swa_snap_capture_impl(tokens.data(), (int64_t) n, pics, kv_store_ctrl_tag(*this));
+    m->swa_snap_capture_impl(tokens.data(), (int64_t) n, pics, kv_store_ctrl_tag(*this), want_spans);
 }
 
 size_t Model::weak_admit(const int32_t* ids, size_t n_ids,

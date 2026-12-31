@@ -15,6 +15,8 @@ namespace hy4 {
 struct PictureSpan {
     int64_t start = 0;    // the first image token's place in the conversation
     int gh = 0, gw = 0;   // rows; tokens a row, its newline counted
+    uint64_t hash = 0;    // pixels' hash (identity only; picture_pos never reads it)
+    bool operator==(const PictureSpan&) const = default;
 };
 
 /// out[3]: the time, the row and the column of the token at place p.  spans: the conversation's pictures, by start.

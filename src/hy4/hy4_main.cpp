@@ -594,6 +594,7 @@ bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
         q.hash = h;
         v.push_back(std::move(q));
     }
+    std::sort(v.begin(), v.end(), [](const Pic& a, const Pic& b) { return a.start < b.start; });
     return true;
 }
 
@@ -635,6 +636,7 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
         im.start = q.start;
         im.gh = q.height / vg->factor();
         im.gw = q.width / vg->factor() + 1;
+        im.hash = q.hash;
         if (q.start + n > (long long) from && !m.encode_image(q.rgb.data(), q.width, q.height, im.rows, err)) return false;
         out.push_back(std::move(im));
     }
@@ -950,11 +952,31 @@ struct Extra {
     }
 };
 
-// a picture in the caches: its first image token's position and its pixels' hash
+// a picture in the caches: its first image token's position, pixels' hash and M-RoPE geometry
 struct Held {
     long long start;
     uint64_t hash;
+    int gh = 0, gw = 0;
 };
+
+// The M-RoPE spans of a conversation's held pictures (start, gh, gw, hash).  Carried with
+// slots and snapshots so a restored picture conversation rebuilds the same rotation coordinates.
+static std::vector<hy4::PictureSpan> spans_of(const std::vector<Held>& held, size_t upto = SIZE_MAX) {
+    std::vector<hy4::PictureSpan> out;
+    for (const auto& h : held)
+        if (h.start >= 0 && (size_t) h.start < upto && h.gh > 0 && h.gw > 0)
+            out.push_back({h.start, h.gh, h.gw, h.hash});
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
+    return out;
+}
+static std::vector<hy4::PictureSpan> spans_of(const hy4::Model& m, const std::vector<Pic>& pics) {
+    const int f = m.vision() ? m.vision()->factor() : 32;
+    std::vector<hy4::PictureSpan> out;
+    for (const auto& q : pics)
+        if (q.start >= 0) out.push_back({q.start, q.height / f, q.width / f + 1, q.hash});
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
+    return out;
+}
 
 // ---- B3b: the single admit arbiter + the store's save trigger --------------------
 // Everything here is inert unless MAYA_HY4_KV_STORE=1: with the env off admit_prefix
@@ -982,7 +1004,19 @@ static std::vector<std::pair<int64_t, uint64_t>> pic_pairs(const std::vector<Pic
     std::vector<std::pair<int64_t, uint64_t>> r;
     r.reserve(pics.size());
     for (const Pic& p : pics) r.push_back({p.start, p.hash});
+    std::sort(r.begin(), r.end());
     return r;
+}
+// In-RAM short-sequence拍点: independent of MAYA_HY4_KV_STORE (never touches disk).
+// Uses the conversation-level `held` (start/hash/gh/gw), not the request-level cs.pics
+// (which is cleared before拍点), so picture snapshots carry their M-RoPE identity.
+static void short_snap_prompt_capture(hy4::Model& m, const std::vector<int>& state,
+                                      const std::vector<Held>& held) {
+    std::vector<std::pair<int64_t, uint64_t>> pics;
+    for (const auto& h : held)
+        if (h.start >= 0 && (size_t) h.start < state.size()) pics.push_back({h.start, h.hash});
+    std::sort(pics.begin(), pics.end());
+    m.short_snap_capture(state.data(), (int64_t) state.size(), pics, spans_of(held, state.size()));
 }
 
 static std::vector<hy4::admit::PicRef> held_refs(const std::vector<Held>& v) {
@@ -1364,7 +1398,7 @@ static void kv_store_prompt_boundary(hy4::Model& m, const std::string& pack,
     std::vector<std::pair<int64_t, uint64_t>> p;
     for (const Held& h : held)
         if (h.start >= 0 && (size_t) h.start < t.size()) p.push_back({h.start, h.hash});
-    m.weak_capture(t, p, false);
+    m.weak_capture(t, p, false, spans_of(held));
     // The design's "prompt boundary" full checkpoint: the largest 16K-aligned prefix of the prompt.  Without
     // this, the store only has the finish tail (prompt+answer), which is longer than a repeat of the same
     // prompt and can never be picked (pick_catalog requires a strict, shorter prefix).  A repeat then hits
@@ -1386,7 +1420,7 @@ static void kv_store_prompt_boundary(hy4::Model& m, const std::string& pack,
         if (kv_store_boundary_save(m, pack, state, held, n, already, writer, parent_rid, &rid))
             already = n;
     }
-    m.weak_capture(aligned, aligned_pics, false);
+    m.weak_capture(aligned, aligned_pics, false, spans_of(held, n));
 }
 
 // At the request's end: a finish-tail weak point and the largest 16K-aligned prefix
@@ -1403,7 +1437,7 @@ static void kv_store_finish(hy4::Model& m, const std::string& pack,
     std::vector<std::pair<int64_t, uint64_t>> pics;
     for (const Held& h : held)
         if (h.start >= 0 && (size_t) h.start < all.size()) pics.push_back({h.start, h.hash});
-    if (!failed) m.weak_capture(all, pics, true);
+    if (!failed) m.weak_capture(all, pics, true, spans_of(held));
     const size_t seg = hy4::kv_store::segment_tokens_from_env();
     const size_t n = all.size() - all.size() % seg;
     if (failed || n == 0 || n < seg) return;
@@ -1422,7 +1456,7 @@ static void kv_store_finish(hy4::Model& m, const std::string& pack,
     if (!boundary_ok) {
         // The last submitted boundary failed after last_saved had been advanced;
         // write this aligned prefix fully instead of trusting the optimistic value.
-        if (full_save()) m.weak_capture(aligned, aligned_pics, false);
+        if (full_save()) m.weak_capture(aligned, aligned_pics, false, spans_of(held, n));
         return;
     }
     // The prefill boundary already wrote this exact prefix; only the weak finish
@@ -1473,7 +1507,7 @@ static void kv_store_finish(hy4::Model& m, const std::string& pack,
         kv_store_writer_wait(writer, parent_rid, 0);
         saved = full_save();
     }
-    if (saved) m.weak_capture(aligned, aligned_pics, false);   // segment boundary
+    if (saved) m.weak_capture(aligned, aligned_pics, false, spans_of(held, n));   // segment boundary
 }
 
 // Conversations kept aside (DeepSeek's #356, ported - maya-ds4's slot keep): when a request does not continue the
@@ -1564,6 +1598,8 @@ struct Slots {
         for (const Held& h : s.pics) {
             put((uint64_t) h.start);
             put(h.hash);
+            put((uint64_t) (uint32_t) h.gh);
+            put((uint64_t) (uint32_t) h.gw);
         }
         put(kMeta);
         const std::string tmp = path + ".tmp";
@@ -1602,10 +1638,12 @@ struct Slots {
         if (!get(kp) || kp == 0 || kp > nt || !get(np) || np > 4096) return false;
         s.keep = (int64_t) kp;
         s.pics.clear();
+        const bool with_geo = (b.size() - off) >= 24 * (size_t) np + 8;   // old .meta had (start, hash) only
         for (uint64_t i = 0; i < np; ++i) {
-            uint64_t st = 0, h = 0;
+            uint64_t st = 0, h = 0, g1 = 0, g2 = 0;
             if (!get(st) || !get(h) || st >= nt || (!s.pics.empty() && (long long) st <= s.pics.back().start)) return false;
-            s.pics.push_back({(long long) st, h});
+            if (with_geo && (!get(g1) || !get(g2))) return false;
+            s.pics.push_back({(long long) st, h, (int) (uint32_t) g1, (int) (uint32_t) g2});
         }
         return get(magic) && magic == kMeta && off == b.size();
     }
@@ -1747,7 +1785,7 @@ struct Slots {
         const double t0 = now();
         auto buf = std::make_shared<std::vector<uint8_t>>();
         std::string e;
-        const uint64_t b = m.slot_save(state, ring_keep, *buf, e);
+        const uint64_t b = m.slot_save(state, ring_keep, *buf, e, spans_of(held));
         if (!b) {
             note("not saved (" + e + ")");
             return;
@@ -2093,7 +2131,8 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
         // [N-REPLAY, N) with indexed layers keeping their disk originals.
         if (kv_swa_tail_none() && restored_from > 0) {
             cs.swa_hi = restored_from;   // save floor: never rewrite the restored last block
-            if (m.swa_snap_hit(r.ids.data(), r.ids.size(), (int64_t) restored_from, pic_pairs(pics))) {
+            if (m.swa_snap_hit(r.ids.data(), r.ids.size(), (int64_t) restored_from, pic_pairs(pics),
+                               spans_of(m, pics))) {
                 from = restored_from;
                 std::fprintf(stderr, "hy4: swa snap hit at %zu (skip re-prefill)\n", restored_from);
             } else {
@@ -2104,14 +2143,33 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             }
         }
         cs.kv_saved = cs.swa_hi ? cs.swa_hi : from;
+        bool slot_taken = false, slot_lost = false;
         if (slot_switch) {
             std::vector<Held> want;
             for (const Pic& x : pics) want.push_back({x.start, x.hash});
             bool lost = false;
             const int want_tag = (want_abl ? 1 : 0) | (want_lora ? 2 : 0);
             const size_t back = slots.take(r.ids, want, want_tag, from, state, held, dirty, lost);
-            if (back > 0) from = back;
-            else if (lost) from = 0;
+            if (back > 0) { from = back; slot_taken = true; }
+            else if (lost) { from = 0; slot_lost = true; }
+        }
+        // (in-RAM short snapshots) a short conversation's indexed + SWA rows live only in
+        // pinned host memory; restore the longest matching strict prefix when no disk/slot
+        // restore already loaded a longer one.
+        if (!slot_taken && !slot_lost && cs.swa_hi == 0 && restored_from == 0) {
+            int64_t short_from = 0;
+            bool poisoned = false;
+            if (m.short_snap_admit(r.ids.data(), r.ids.size(), pic_pairs(pics), spans_of(m, pics),
+                                   (int64_t) from, short_from, poisoned) && short_from > (int64_t) from) {
+                from = (size_t) short_from;
+                cs.swa_hi = short_from;   // save floor only; never advance the disk watermark
+                std::fprintf(stderr, "hy4: short snap hit at %lld (in-RAM, skip prefill)\n", (long long) short_from);
+            } else if (poisoned && m.end() == 0) {
+                from = 0;
+                cs.kv_saved = 0;
+                state.clear();
+                held.clear();
+            }
         }
         cs.ablated = want_abl;
         // (B3b) With a live/snap prefix `state` already holds ids[0..from); with a
@@ -2131,7 +2189,8 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
                 state.clear();   // (the caches' pictures are no longer known)
                 return PF_EARLY;   // (PR2) picture_rows error
             }
-            for (const Pic& x : pics) held.push_back({x.start, x.hash});
+            const int f = m.vision() ? m.vision()->factor() : 32;
+            for (const Pic& x : pics) held.push_back({x.start, x.hash, x.height / f, x.width / f + 1});
             m.set_images(std::move(rows));
         }
         ok = true; cancel = false;
@@ -2227,6 +2286,9 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
     try { kv_store_prompt_boundary(m, pack, state, held, cs.kv_saved, cs.kv_writer, cs.kv_rid); }
     catch (const std::exception& e) { std::fprintf(stderr, "hy4: kv_store_prompt_boundary: %s\n", e.what()); }
     catch (...) { std::fprintf(stderr, "hy4: kv_store_prompt_boundary: unknown failure\n"); }
+    try { short_snap_prompt_capture(m, state, held); }
+    catch (const std::exception& e) { std::fprintf(stderr, "hy4: short_snap_prompt_capture: %s\n", e.what()); }
+    catch (...) { std::fprintf(stderr, "hy4: short_snap_prompt_capture: unknown failure\n"); }
     return PF_OK;   // (PR2) prefill done, go to decode
 }
 
@@ -2550,6 +2612,9 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
         try { kv_store_finish(m, cs.kv_pack, state, held, !fail.empty(), cs.kv_saved, cs.kv_writer, cs.kv_rid); }
         catch (const std::exception& e) { std::fprintf(stderr, "hy4: kv_store_finish: %s\n", e.what()); }
         catch (...) { std::fprintf(stderr, "hy4: kv_store_finish: unknown failure\n"); }
+        try { short_snap_prompt_capture(m, state, held); }
+        catch (const std::exception& e) { std::fprintf(stderr, "hy4: short_snap_finish_capture: %s\n", e.what()); }
+        catch (...) { std::fprintf(stderr, "hy4: short_snap_finish_capture: unknown failure\n"); }
         emit_DONE(produced, r.ids.size(), t1 - t0, t2 - t1, finish, d_acc, d_off, from,
                    std::max(0LL, d_ex - d_cpu), std::max(0LL, d_ex));
         std::fflush(stdout);

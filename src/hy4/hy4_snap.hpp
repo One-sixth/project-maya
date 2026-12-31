@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "hy4_picture_pos.hpp"
+
 namespace hy4 {
 
 struct SnapPoint {
@@ -35,7 +37,25 @@ struct SwaSnap {
     // (vision guard) pictures at positions < at: (start, hash).  Two prompts with
     // identical token ids but different pictures are NOT the same SWA window.
     std::vector<std::pair<int64_t, uint64_t>> pics;
+    // M-RoPE spans (start, gh, gw, hash) at positions < at: needed to rebuild the
+    // rotation coordinate system when a picture conversation resumes from a snapshot.
+    std::vector<PictureSpan> spans;
     // combined control tag (ablate + cvec + lora) at capture; "" for stock/off
+    std::string ctrl_tag;
+};
+
+// (in-RAM only) one process-wide short-sequence snapshot: a complete slot_save-format
+// buffer (indexed lat/pool/ivg + SWA tail + hring + M-RoPE spans) held in pinned host
+// memory, never written to disk.  `rows` points into Model::Impl::short_snap_base_.
+struct ShortSnap {
+    uint64_t h = 0;          // snap_hash of tokens [0, at)
+    int64_t at = -1;         // position N this snapshot was taken at (-1: empty slot)
+    int64_t keep = 0;        // tail rows kept per layer
+    size_t bytes = 0;        // slot_save buffer length actually stored (<= stride)
+    uint64_t used = 0;       // last-use clock; eviction overwrites the smallest
+    uint8_t* rows = nullptr; // base + i*stride
+    std::vector<std::pair<int64_t, uint64_t>> pics;
+    std::vector<PictureSpan> spans;
     std::string ctrl_tag;
 };
 
