@@ -23,6 +23,7 @@
 #include "hy4_load_threads.hpp"
 #include "hy4_ix_p2p_guard.hpp"
 #include "hy4_ix_split.hpp"
+#include "hy4_dma_batch.hpp"
 #if defined(MAYA_HY4_RDNA_FUSED)
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #endif
@@ -23062,19 +23063,29 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         cudaDeviceSynchronize();
     }
     I.df.h2d_pending = false;
+    // (US-004 / HY4_DMA_BATCH) opt-in batched H2D submission of the slot's independent
+    // row/tag copies; default off keeps the exact per-copy cudaMemcpy path below.
+    hy4::DmaBatch dma(data, bytes, hy4::DmaBatch::mode() != 0);
+    int cur_dev = I.G[(size_t) I.head_gpu].dev;
     // (from the first row written on, a failure leaves the model empty: never two conversations' rows mixed)
     bool ok = true, wrote = false;
+    auto h2d = [&](void* dst, const void* src, size_t len) {
+        if (dma.on()) {
+            ok = ok && dma.add(cur_dev, dst, src, len);
+            return;
+        }
+        ok = ok && cudaMemcpy(dst, src, len, cudaMemcpyHostToDevice) == cudaSuccess;
+    };
     auto put_rows = [&](void* dev, size_t rb, int64_t p0, int64_t cnt, int64_t ring, size_t src) {
         uint8_t* d = static_cast<uint8_t*>(dev);
         wrote = true;
         if (!ring) {
-            ok = ok && cudaMemcpy(d + (size_t) p0 * rb, data + src, (size_t) cnt * rb, cudaMemcpyHostToDevice) == cudaSuccess;
+            h2d(d + (size_t) p0 * rb, data + src, (size_t) cnt * rb);
         } else if (cnt > 0) {
             const int64_t s = p0 % ring, a = std::min(cnt, ring - s);
-            ok = ok && cudaMemcpy(d + (size_t) s * rb, data + src, (size_t) a * rb, cudaMemcpyHostToDevice) == cudaSuccess;
+            h2d(d + (size_t) s * rb, data + src, (size_t) a * rb);
             if (cnt > a)
-                ok = ok && cudaMemcpy(d, data + src + (size_t) a * rb, (size_t) (cnt - a) * rb,
-                                      cudaMemcpyHostToDevice) == cudaSuccess;
+                h2d(d, data + src + (size_t) a * rb, (size_t) (cnt - a) * rb);
         }
     };
     const int64_t N = (int64_t) n;
@@ -23090,7 +23101,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         std::vector<int> tg((size_t) res, -1);
         for (int64_t p = v0; p < N; ++p) tg[(size_t) (p % res)] = (int) p;
         put_rows(l->kv, kvb, v0, N - v0, res, src + (size_t) v0 * kvb);
-        ok = ok && cudaMemcpy(l->tag, tg.data(), sizeof(int) * (size_t) res, cudaMemcpyHostToDevice) == cudaSuccess;
+        h2d(l->tag, tg.data(), sizeof(int) * (size_t) res);
         l->hi = N;
         const bool first = std::find(hosts_done.begin(), hosts_done.end(), (const void*) l->hrows) == hosts_done.end();
         if (first) hosts_done.push_back(l->hrows);
@@ -23120,8 +23131,8 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             ht[(size_t) (p % H)] = (int) p;
             hx[(size_t) p] = (int) (p % H);
         }
-        ok = ok && cudaMemcpy(l->htag, ht.data(), sizeof(int) * ht.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
-             cudaMemcpy(l->hidx, hx.data(), sizeof(int) * hx.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+        h2d(l->htag, ht.data(), sizeof(int) * ht.size());
+        h2d(l->hidx, hx.data(), sizeof(int) * hx.size());
         std::fill(l->fpos.begin(), l->fpos.end(), -1);
         l->fcur = 0;
     };
@@ -23133,7 +23144,8 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             return;
         }
         for (Layer* l : copies) {
-            cudaSetDevice(I.G[(size_t) l->gpu].dev);
+            cur_dev = I.G[(size_t) l->gpu].dev;
+            cudaSetDevice(cur_dev);
             size_t src = off;
             if (l->swa) {
                 put_rows(l->kv, kvb, N - keep, keep, l->ring, src);
@@ -23168,7 +23180,8 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         uint64_t b = 0;
         if (!get(b) || off + b > bytes) ok = false;
         else {
-            cudaSetDevice(I.G[(size_t) I.head_gpu].dev);
+            cur_dev = I.G[(size_t) I.head_gpu].dev;
+            cudaSetDevice(cur_dev);
             put_rows(I.hring, (size_t) I.g.n_embd * 4, N - keep, keep, R, off);
             off += (size_t) b;
         }
@@ -23194,6 +23207,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     }
     uint64_t tail = 0;
     if (ok && (!get(tail) || tail != magic || off != bytes)) ok = false;
+    ok = ok && dma.flush();   // (HY4_DMA_BATCH) fail-closed: no ready state on DMA error
     if (ok)
         for (Gpu& gp : I.G) {
             cudaSetDevice(gp.dev);
