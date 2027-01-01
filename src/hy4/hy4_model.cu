@@ -796,10 +796,10 @@ struct Model::Impl {
     unsigned* hs_fack = nullptr;         // mapped pinned [kLine] (peer -> lead sequence)
     unsigned hs_seq = 0, hs_win_v0 = 0;
     // (HY4_CONCURRENT_PREFILL, default off) hs_pf_slot_==1 keeps the original singleton mailbox layout;
-    // when >1, the four mailboxes and the monotone v bases are indexed by conversation slot.
+    // when >1, the four mailboxes and ONE monotone v base per mailbox slot (including the extra batch slot).
     int hs_pf_slot_ = 1;
-    unsigned* hs_seq_per_ = nullptr;
-    unsigned* hs_win_v0_ = nullptr;
+    unsigned* hs_pf_seq_ = nullptr;
+    int hs_batch_slot() const { return batch_n > 0 ? n_seq_ : cur_; }
     unsigned* hs_freq_at(int slot) { return hs_pf_slot_ > 1 ? hs_freq + (size_t) slot * kLine : hs_freq; }
     unsigned* hs_fack_at(int slot) { return hs_pf_slot_ > 1 ? hs_fack + (size_t) slot * kLine : hs_fack; }
     float* hs_req_p_at(int slot) {
@@ -2567,10 +2567,8 @@ struct Model::Impl {
             hs_crew->wait();
         }
         hs_crew.reset();
-        delete[] hs_seq_per_;
-        delete[] hs_win_v0_;
-        hs_seq_per_ = nullptr;
-        hs_win_v0_ = nullptr;
+        delete[] hs_pf_seq_;
+        hs_pf_seq_ = nullptr;
         hs_graphs_clear();
         if (mtp_crew) mtp_crew->wait();
         mtp_crew.reset();
@@ -6608,7 +6606,9 @@ struct Model::Impl {
             const char* e = std::getenv("HY4_CONCURRENT_PREFILL");
             return e && *e && std::atoi(e) != 0;
         }();
-        const int want_slots = (concurrent_pf && o.tp <= 1 && (!hs_on || hs_host) && hs_on) ? n_seq_ : 1;
+        // gate-on reserves one extra mailbox slot for forward_batch (batch_n > 0), which mixes sequences
+        // in a single window and cannot share any conversation's monotonic v sequence.
+        const int want_slots = (concurrent_pf && o.tp <= 1 && (!hs_on || hs_host) && hs_on) ? n_seq_ + 1 : 1;
         auto hs_free_setup = [&]() {
             hs_crew.reset();
             for (int i = 0; i < 44; ++i) {
@@ -6633,8 +6633,8 @@ struct Model::Impl {
             hs_req_tok = nullptr; hs_req_p = nullptr; hs_y = nullptr; hs_freq = nullptr; hs_fack = nullptr;
             hs_swap = nullptr; hs_meta_src_h = nullptr; hs_meta_dst_h = nullptr;
             hs_meta_map_h = nullptr; hs_meta_nf_h = nullptr;
-            delete[] hs_seq_per_; delete[] hs_win_v0_;
-            hs_seq_per_ = nullptr; hs_win_v0_ = nullptr;
+            delete[] hs_pf_seq_;
+            hs_pf_seq_ = nullptr;
         };
 #define HS_CK(x)                                                                               \
     do {                                                                                       \
@@ -6688,10 +6688,7 @@ struct Model::Impl {
                 for (int i = 0; i < g.n_layer; ++i)
                     for (int k = 0; k < 3; ++k) HS_CK(cudaEventCreate(&hs_pev[i][k]));
             }
-            if (slots > 1) {
-                hs_seq_per_ = new unsigned[slots]();
-                hs_win_v0_ = new unsigned[slots]();
-            }
+            if (slots > 1) hs_pf_seq_ = new unsigned[slots]();
             return true;
         };
 #undef HS_CK
@@ -14763,8 +14760,9 @@ struct Model::Impl {
                   bool defer_sh_add = false) {
         StageHost& S = shost();   // (HY4_PP: the calling stage's host buffers)
         const int E = g.n_embd;
-        // (HY4_CONCURRENT_PREFILL) mailboxes stay singleton when hs_pf_slot_==1; gate-on indexes by bound slot.
-        const int hs_slot = cur_;
+        // (HY4_CONCURRENT_PREFILL) mailboxes stay singleton when hs_pf_slot_==1; gate-on uses one
+        // monotone sequence per conversation and one dedicated sequence for forward_batch.
+        const int hs_slot = hs_batch_slot();
         unsigned* const hs_fq = hs_freq_at(hs_slot);
         unsigned* const hs_fk = hs_fack_at(hs_slot);
         float* const hs_rp = hs_req_p_at(hs_slot);
@@ -18270,7 +18268,7 @@ struct Model::Impl {
             CK(cudaEventSynchronize(df.ev_h2d));
             df.h2d_pending = false;
         }
-        if (hs_pf_slot_ > 1) hs_win_v0 = hs_win_v0_[cur_];
+        if (hs_pf_slot_ > 1) hs_win_v0 = hs_pf_seq_[hs_batch_slot()];
 
         struct EgJoin {
             Crew* c = nullptr;
@@ -18303,15 +18301,16 @@ struct Model::Impl {
         bool hs_running = false;
         const bool do_hs_prof = hs_prof && hs_on && T <= W && g.n_layer <= 44;
         const bool wprof = fx.prof && T <= W && G.size() == 1;
-        // (HY4_CONCURRENT_PREFILL) gate-on tracks a monotone v base for whichever path (token window or
-        // half-chunk ping-pong) starts the peer on the current slot; gate-off leaves hs_pf_base_ptr null.
+        // (HY4_CONCURRENT_PREFILL) one monotone v base per mailbox slot, shared by both the token window
+        // and half-chunk paths so switching paths on the same slot can never replay a lower flag;
+        // gate-off leaves hs_pf_base_ptr null and clears the singleton mailboxes per window.
         unsigned* hs_pf_base_ptr = nullptr;
         auto start_hs_peer = [&](bool use_graph) {
             if (!hs_on) return;
-            const int slot = cur_;
+            const int slot = hs_batch_slot();
             const bool cp_mail = hs_pf_slot_ > 1;
-            const unsigned base = cp_mail ? hs_win_v0_[slot] : 0u;
-            hs_pf_base_ptr = cp_mail ? hs_win_v0_ + slot : nullptr;
+            const unsigned base = cp_mail ? hs_pf_seq_[slot] : 0u;
+            hs_pf_base_ptr = cp_mail ? hs_pf_seq_ + slot : nullptr;
             unsigned* const fk = hs_fack_at(slot);
             if (!cp_mail) {
                 *(volatile unsigned*) hs_freq = 0u;
@@ -18361,9 +18360,10 @@ struct Model::Impl {
         auto hs_stop = [&](bool ok_lead) {
             if (!hs_running) return;
             hs_running = false;
+            const int stop_slot = hs_batch_slot();
             if (!ok_lead) {
                 hs_abort.store(true, std::memory_order_relaxed);
-                *(volatile unsigned*) hs_freq_at(cur_) = hs_seq + 0x40000000u;
+                *(volatile unsigned*) hs_freq_at(stop_slot) = hs_seq + 0x40000000u;
                 std::atomic_thread_fence(std::memory_order_seq_cst);
             }
             hs_crew->wait();
@@ -18372,13 +18372,13 @@ struct Model::Impl {
                     *hs_pf_base_ptr = hs_seq;
                 } else {
                     // On a failed chunk, drain all streams before clearing this slot's mailboxes so a queued
-                    // set_flag cannot land after the memset and wake a later chunk on this slot.
+                    // set_flag cannot land after the memset, then advance the base past hs_seq so recovery
+                    // never replays a lower v against stale flags.
                     for (Gpu& gpd : G) { cudaSetDevice(gpd.dev); cudaDeviceSynchronize(); }
-                    std::memset(hs_freq_at(cur_), 0, sizeof(unsigned) * kLine);
-                    std::memset(hs_fack_at(cur_), 0, sizeof(unsigned) * kLine);
-                    *hs_pf_base_ptr = 0;
-                    hs_seq = 0;
-                    hs_win_v0 = 0;
+                    std::memset(hs_freq_at(stop_slot), 0, sizeof(unsigned) * kLine);
+                    std::memset(hs_fack_at(stop_slot), 0, sizeof(unsigned) * kLine);
+                    *hs_pf_base_ptr = hs_seq + 1;
+                    hs_win_v0 = hs_seq + 1;
                 }
             }
         };
@@ -18603,10 +18603,10 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, gp.s));
             k::expand_streams(gp.cur, T, hc, E, gp.x, gp.s);
 
-            const int slot = cur_;
+            const int slot = hs_batch_slot();
             const bool cp_mail = hs_pf_slot_ > 1;
-            const unsigned base = cp_mail ? hs_seq_per_[slot] : 0u;
-            hs_pf_base_ptr = cp_mail ? hs_seq_per_ + slot : nullptr;
+            const unsigned base = cp_mail ? hs_pf_seq_[slot] : 0u;
+            hs_pf_base_ptr = cp_mail ? hs_pf_seq_ + slot : nullptr;
             unsigned* const fk = hs_fack_at(slot);
             if (!cp_mail) {
                 *(volatile unsigned*) hs_freq = 0u;

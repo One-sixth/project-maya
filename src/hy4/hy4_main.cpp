@@ -3481,6 +3481,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                     m.set_ablate(g0.ablated);
                     m.set_slot_lora(g0.idx, g0.lora);
                     std::string berr;
+                    if (cp_ok) m.sync_all();   // (HY4_CONCURRENT_PREFILL) drain slot streams before batch uses its dedicated mailbox
                     const bool ok = m.forward_batch(bslots, B, lg_ptr, berr);
                     for (int b = 0; b < B; ++b) {
                         const ReadySlot& rc = grp[off + (size_t) b];
