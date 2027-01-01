@@ -90,6 +90,7 @@
 // OUT: this run's own log-probabilities in the same format, a base for another setting's --kld.
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2025,6 +2026,15 @@ struct ConvState {
     std::string        kv_pack;
     size_t             kv_saved = 0;
     size_t             swa_hi = 0;              // (M8 mode B) replay window end N; chunks align to it
+    // (HY4_CONCURRENT_PREFILL) resumable prompt cursor; inert when off (gate-off keeps the original single call).
+    bool               pf_started = false;      // admit段已完成
+    bool               pf_alone = false;        // 原 last_alone 局部
+    bool               pf_pp_body = false;      // 原 pp_body 局部
+    bool               pf_sp_pf = false;        // 原 sp_pf 局部
+    long               pf_sp_job = -1;          // 原 sp_pf_job 局部
+    size_t             pf_body = 0;             // 原 body 局部
+    size_t             pf_from = 0;             // 原 from 局部 (emit_PP 第 6 参数)
+    size_t             pf_a = 0;                // 下一个 chunk 的起点，原 a 局部
 
 };
 
@@ -2068,19 +2078,20 @@ static void begin_decode(ConvState& cs, hy4::Model& m, std::vector<float>& lg,
 
 
 // (PR2) prefill_step: the prompt path of one request, verbatim from serve() (:1320-1424).
-// Returns true to go on to decode, false when the request was finished early (ERR/cancel).
-enum PrefillStep { PF_OK = 1, PF_EARLY = 0 };
-static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
-                         std::vector<float>& lg, std::string& err, bool abl_default,
-                         const std::string& pack, bool lora_default = false, int slot = -1) {
-    // aliases: bind every ConvState field to its original local name (body stays verbatim)
+// (HY4_CONCURRENT_PREFILL) split into admit / chunks(max_chunks, cp_on) / finish so gate-on can yield
+// one chunk per slot per scheduling round; the gate-off wrapper preserves the original byte-identical path.
+enum PrefillStep { PF_OK = 1, PF_EARLY = 0, PF_MORE = 2 };
+
+// Admit segment (once per request). Returns false (PF_EARLY) when picture_rows emitted ERR/DONE.
+static bool prefill_admit(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
+                          std::string& err, bool abl_default, const std::string& pack,
+                          bool lora_default, int slot) {
     std::vector<int>&  state  = cs.state;
     std::vector<Held>& held   = cs.held;
     bool&              dirty  = cs.dirty;
     Req&               r      = cs.r;
     std::vector<Pic>&  pics   = cs.pics;
     double&            t0     = cs.t0;
-    double&            t1     = cs.t1;
     size_t&            from   = cs.from;
     bool&              ok     = cs.ok;
     bool&              cancel = cs.cancel;
@@ -2221,12 +2232,42 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             std::string se;
             if (!m.sp_start(se)) { err = se; ok = false; cancel = true; sp_pf = false; }
         }
-        long sp_pf_job = -1;
-        for (size_t a = from; !cancel && a < r.ids.size();) {
-            size_t lim = (a < body ? body : r.ids.size()) - a;
+        cs.pf_alone = alone;
+        cs.pf_body = body;
+        cs.pf_pp_body = pp_body;
+        cs.pf_sp_pf = sp_pf;
+        cs.pf_from = from;
+        cs.pf_a = from;
+        cs.pf_sp_job = -1;
+        return true;
+    }
+
+// Chunk loop segment. max_chunks <= 0 reads the whole prompt (gate-off wrapper uses INT_MAX).
+// PF_MORE means the prompt cursor is persisted in cs and this slot can yield for a decode round.
+static PrefillStep prefill_chunks(ConvState& cs, hy4::Model& m, Lines& in, std::vector<float>& lg,
+                                  const std::string& pack, int slot, int max_chunks, bool cp_on) {
+    std::vector<int>&  state  = cs.state;
+    std::vector<Held>& held   = cs.held;
+    bool&              dirty  = cs.dirty;
+    Req&               r      = cs.r;
+    double&            t0     = cs.t0;
+    double&            t1     = cs.t1;
+    bool&              ok     = cs.ok;
+    bool&              cancel = cs.cancel;
+    std::string&       err    = cs.err;
+    const int C = std::max(1, m.chunk());
+    const bool alone = cs.pf_alone;
+    const size_t body = cs.pf_body;
+    const bool pp_body = cs.pf_pp_body;
+    bool sp_pf = cs.pf_sp_pf;
+    long sp_pf_job = cs.pf_sp_job;
+        size_t a = cs.pf_a;
+        int done_chunks = 0;
+        for (; !cancel && a < r.ids.size() && (max_chunks <= 0 || done_chunks < max_chunks);) {
+            size_t lim = (a < cs.pf_body ? cs.pf_body : r.ids.size()) - a;
             if (cs.swa_hi && a < cs.swa_hi) lim = std::min(lim, cs.swa_hi - a);
-            const int T = pp_body && a == from ? (int) (body - from)
-                                               : (int) std::min<size_t>((size_t) C, lim);
+            const int T = cs.pf_pp_body && a == cs.pf_from ? (int) (cs.pf_body - cs.pf_from)
+                                                           : (int) std::min<size_t>((size_t) C, lim);
             const bool last = a + (size_t) T == r.ids.size();
             if (sp_pf) {
                 if (sp_pf_job >= 0) {
@@ -2244,6 +2285,7 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             }
             state.insert(state.end(), r.ids.begin() + (long) a, r.ids.begin() + (long) a + T);
             a += (size_t) T;
+            ++done_chunks;
             // (M4) every 16K boundary is a resumable checkpoint; inert when the store is off.
             const size_t kv_seg = hy4::kv_store::segment_tokens_from_env();
             if (hy4::Model::kv_store_enabled() && kv_seg && a >= kv_seg) {
@@ -2258,7 +2300,7 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
                 }
             }
             const double ms = now() * 1e3 - t0;
-            emit_PP(a, r.ids.size(), ms, ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0, from);
+            emit_PP(a, r.ids.size(), ms, ms > 0 ? 1000.0 * (double) (a - cs.pf_from) / ms : 0.0, cs.pf_from);
             std::fflush(stdout);
             if (stopped(in) && !last) {
                 cancel = true;
@@ -2269,6 +2311,9 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             std::string e;
             if (!m.sp_wait_job(sp_pf_job, slot, e)) { ok = false; err = e; }
         }
+        cs.pf_a = a;
+        cs.pf_sp_job = sp_pf_job;
+        if (max_chunks > 0 && done_chunks >= max_chunks && !cancel && ok && a < r.ids.size()) return PF_MORE;
         dirty = true;   // (the caches' conversation is a new one now)
         t1 = now() * 1e3;
         if (!ok) {
@@ -2276,15 +2321,23 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             done_cancel(r.ids.size());
             state.clear();
             held.clear();
-            m.set_images({});
+            if (cp_on) m.clear_slot_images(slot); else m.set_images({});
             return PF_EARLY;   // (PR2) forward error
         }
         if (cancel) {
-            emit_done_cancel(r.ids.size(), t1 - t0, from);
+            emit_done_cancel(r.ids.size(), t1 - t0, cs.pf_from);
             std::fflush(stdout);
-            m.set_images({});
+            if (cp_on) m.clear_slot_images(slot); else m.set_images({});
             return PF_EARLY;   // (PR2) cancel
         }
+    return PF_OK;   // (PR2) all prompt chunks done
+}
+
+// Finish segment (once per request, after the last chunk).
+static void prefill_finish(ConvState& cs, hy4::Model& m, const std::string& pack, int slot) {
+    (void) slot;
+    std::vector<int>&  state = cs.state;
+    std::vector<Held>& held  = cs.held;
     // (M4) RAM weak point + largest 16K-aligned prompt-boundary checkpoint (inert when off)
     try { kv_store_prompt_boundary(m, pack, state, held, cs.kv_saved, cs.kv_writer, cs.kv_rid); }
     catch (const std::exception& e) { std::fprintf(stderr, "hy4: kv_store_prompt_boundary: %s\n", e.what()); }
@@ -2292,7 +2345,18 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
     try { short_snap_prompt_capture(m, state, held); }
     catch (const std::exception& e) { std::fprintf(stderr, "hy4: short_snap_prompt_capture: %s\n", e.what()); }
     catch (...) { std::fprintf(stderr, "hy4: short_snap_prompt_capture: unknown failure\n"); }
-    return PF_OK;   // (PR2) prefill done, go to decode
+}
+
+static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
+                         std::vector<float>& lg, std::string& err, bool abl_default,
+                         const std::string& pack, bool lora_default = false, int slot = -1) {
+    cs.pf_started = false;
+    cs.pf_sp_job = -1;
+    if (!prefill_admit(cs, m, slots, in, err, abl_default, pack, lora_default, slot)) return false;
+    PrefillStep r = prefill_chunks(cs, m, in, lg, pack, slot, INT_MAX, false);
+    if (r != PF_OK) return false;
+    prefill_finish(cs, m, pack, slot);
+    return true;
 }
 
 // (PR2) decode_round: one answer's decode loop, verbatim from serve() (:1425-1632).
@@ -2777,6 +2841,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         ConvState cs;
         bool busy = false, begun = false;   // begun: begin_decode() already called this request
         int rid = 0;
+        int idx = -1;                       // (HY4_CONCURRENT_PREFILL) slot index in S
         std::vector<float> lg;
         bool lg_pin = false;
         void init_lg(hy4::Model& m) { lg.assign((size_t) m.vocab(), 0.0f); lg_pin = hy4::Model::pin(lg.data(), lg.size() * sizeof(float)); }
@@ -2799,7 +2864,23 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         }
     };
     std::vector<RunSlot> S((size_t) N);
+    for (int i = 0; i < N; ++i) S[(size_t) i].idx = i;
     for (auto& s : S) s.init_lg(m);
+    // (HY4_CONCURRENT_PREFILL, default off) chunk round-robin across --parallel N prefill slots.
+    static const bool concurrent_pf = [] {
+        const char* e = std::getenv("HY4_CONCURRENT_PREFILL");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    const bool cp_capable = m.concurrent_prefill_capable();
+    const bool cp_active = m.concurrent_prefill_active();
+    const bool cp_ok = concurrent_pf && cp_capable && cp_active && N >= 2 && !m.sp_active() && !m.sp_prefill_ok();
+    if (concurrent_pf && !cp_ok) {
+        const char* why = !cp_capable ? "requires tp<=1 and no non-host helper-split graph path"
+                          : !cp_active ? "helper-split host mailboxes unavailable; serial Pass 1"
+                          : N < 2 ? "requires --parallel >= 2"
+                          : "SplitPipe prefill is active";
+        std::fprintf(stderr, "NOTE HY4_CONCURRENT_PREFILL: off (%s)\n", why);
+    }
     const bool batch_on = !(std::getenv("HY4_BATCH_DECODE") && std::atoi(std::getenv("HY4_BATCH_DECODE")) == 0);
     std::vector<float> lg_batch;
     bool lg_batch_pin = false;
@@ -2814,10 +2895,11 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
     auto finish_slot_tail = [&](RunSlot& s, const std::string& fail) {
         ConvState& cs = s.cs;
         if (cs.tail_done) return;
+        t_rid = s.rid;
         cs.ended = true;
         cs.tail_done = true;
         const bool failed = !fail.empty();
-        m.set_images({});
+        if (cp_ok) m.clear_slot_images(s.idx); else m.set_images({});
         if (failed) {
             emit_ERR(fail.c_str());
             std::fprintf(stderr, "hy4: %s\n", fail.c_str());
@@ -2928,6 +3010,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             s.cs.extra = Extra{}; s.cs.confs.clear();    // once per admitted request (same as N=1 serve)
             s.cs.kv_writer = kw[pick].get(); s.cs.kv_pack = pack;
             s.cs.kv_rid.clear(); s.cs.kv_saved = 0; s.cs.swa_hi = 0;
+            s.cs.pf_started = false; s.cs.pf_sp_job = -1;
             s.rid = p.r.rid; s.begun = false; s.busy = true;
             s.cs.state.clear(); s.cs.held.clear(); s.cs.dirty = false;
             waiting.pop_front();
@@ -3128,6 +3211,57 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             }
         }
         // Pass 1: prefill any admitted slots that have not begun decoding yet (and honor early STOP).
+        if (cp_ok) {
+            // (HY4_CONCURRENT_PREFILL=1) one chunk per prefill slot per round; Pass 2 then decodes begun slots
+            // without waiting for any slot's whole prompt. Prefill early-stop/cancel never calls finish_slot_tail.
+            for (size_t i = 0; i < S.size(); ++i) {
+                RunSlot& s = S[i];
+                if (!s.busy || s.begun) continue;
+                any = true;
+                m.sync_all();
+                m.seq_bind((int) i);
+                m.images_rebind();
+                t_rid = s.rid;
+                s.cs.err.clear();
+                bool done = false;
+                if (!s.cs.pf_started) {
+                    s.cs.swa_hi = 0;
+                    if (s.cs.kv_writer) kv_store_writer_wait(s.cs.kv_writer, s.cs.kv_rid);
+                    s.cs.kv_rid.clear();
+                    if (in.asked_stop(s.rid)) {
+                        s.cs.finish = "cancel";
+                        s.cs.ended = true;
+                        emit_done_cancel(s.cs.r.ids.size(), 0.0, 0);
+                        std::fflush(stdout);
+                        done = true;
+                    } else if (!prefill_admit(s.cs, m, slots, in, s.cs.err, abl_default, pack, lora_default,
+                                              (int) i)) {
+                        done = true;
+                    } else {
+                        s.cs.pf_started = true;
+                    }
+                }
+                if (!done) {
+                    PrefillStep r = prefill_chunks(s.cs, m, in, s.lg, pack, (int) i, 1, true);
+                    if (r == PF_OK) {
+                        m.sync_all();
+                        prefill_finish(s.cs, m, pack, (int) i);
+                        begin_decode(s.cs, m, s.lg, counter, n_draft, floor0, n_more, sure, need, la);
+                        s.begun = true;
+                        s.cs.pf_started = false;
+                    } else if (r == PF_EARLY) {
+                        done = true;
+                    }
+                }
+                if (done) {
+                    m.sync_all();
+                    m.clear_slot_images((int) i);
+                    s.busy = false;
+                    in.forget(s.rid);
+                }
+                t_rid = -1;
+            }
+        } else {
         for (size_t i = 0; i < S.size(); ++i) {
             RunSlot& s = S[i];
             if (!s.busy || s.begun) continue;
@@ -3160,6 +3294,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 s.busy = false;
                 in.forget(s.rid);
             }
+        }
         }
         // Pass 2: collect active decoding slots; batch compatible plain-decode slots (no draft/lookup window)
         // in one Model::forward_batch call sharing dense/attention/expert weight reads and TP all-reduces.

@@ -402,6 +402,15 @@ public:
     void sync_all();
     /// Bind conversation s into the live caches/cursors (save current, apply s); no-op when N<=1 or already bound.
     void seq_bind(int s);
+    /// (HY4_CONCURRENT_PREFILL) capability / active state of the chunk-round-robin prefill path (inert when off).
+    bool concurrent_prefill_capable() const;
+    bool concurrent_prefill_active() const;
+    /// Clear gp.rp after seq_bind without touching the bound conversation's images (gate-on slot switch).
+    void images_rebind();
+    /// Clear only conversation `slot`'s pictures and, when it is bound, the live pictures / gp.rp.
+    /// Requires sync_all() beforehand; never calls seq_bind/save_state/apply_state.
+    void clear_slot_images(int slot);
+
 
     int vocab() const;
     /// Row r of the last forward's logits: its largest value's index (of equals the lowest - the host's argmax), found
