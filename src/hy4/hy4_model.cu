@@ -4478,6 +4478,30 @@ struct Model::Impl {
         };
         const double all_exp_b = sum_eb * (double) g.n_expert;
         const Tensor* ot = pk.get("output.weight");
+        const double hs_keep = 512e6;
+        // dfly_load() copies token_embd.weight to head_gpu when HY4_DFLY_GPU_EMB forces GPU residency
+        // (or auto picks it), gated only by the runtime cudaMemGetInfo() there; that ~0.7 GB copy was
+        // invisible to eval_lead(), so an uncapped automatic n_lead could fill lead with hot experts and
+        // leave session_alloc()/dfly_load() to OOM. Reserve it in the plan itself.
+        const double tok_d_b = [&]() -> double {
+            if (!o.dfly2 || pk.num("dfly_layers") < 1) return 0.0;
+            const Tensor* te = pk.get("token_embd.weight");
+            if (!te) return 0.0;
+            const int tt = type_id(te->type);
+            const char* tg = std::getenv("HY4_DFLY_GPU_EMB");
+            const int tg_mode = tg && *tg ? std::atoi(tg) : -1;
+            const char* mp = std::getenv("HY4_DFLY_MAPPED_EMB");
+            const bool want_mapped = !(mp && std::atoi(mp) == 0);
+            const bool want_tok_d = (tg_mode != 0 || want_mapped) && (tt == 8 || tt == kBF16);
+            const bool prefer_gpu_emb = (tg_mode > 0) || (tg_mode < 0);   // auto: conservatively assume GPU-emb
+            return (want_tok_d && prefer_gpu_emb) ? (double) te->bytes : 0.0;
+        }();
+        // dfly_load() only places df.tok_d when head_gpu has > tbytes + 512 MiB free, and session_alloc()
+        // needs room for the other slots after it. Keep that headroom (plus a 256 MiB margin) in the
+        // plan; hs_keep is still deducted later by n_lead, so only the excess over hs_keep is added here.
+        const double tok_headroom_b = tok_d_b > 0.0
+            ? std::max(0.0, tok_d_b + (512.0 * (1 << 20)) + (256.0 * (1 << 20)) - hs_keep)
+            : 0.0;
         auto eval_lead = [&](kv::KvFmt fmt_try, int64_t kv_res_try) -> double {
             const kv::KvFmt was_fmt = kv_fmt;
             const int64_t was_res = o.kv_resident;
@@ -4488,12 +4512,11 @@ struct Model::Impl {
             double dsum = 0;
             for (int il = 0; il < g.n_layer; ++il) dsum += (double) dense_bytes(il);
             const double pb = kv_res() > 0 ? (double) pick_bytes() : 0.0;
-            const double avail = free_b[(size_t) lead] - head_b - dsum - pb;
+            const double avail = free_b[(size_t) lead] - head_b - dsum - pb - tok_headroom_b;
             kv_fmt = was_fmt;
             o.kv_resident = was_res;
             return avail;
         };
-        const double hs_keep = 512e6;
         const double min_hot = std::min(2.0e9, sum_eb * 16.0);
         const bool can_stream = o.kv_streaming < 0 && !kv_auto_set && o.kv_resident == 0 && kv_auto_n > 0 &&
                                 dfly_plan_bytes() <= 0;
