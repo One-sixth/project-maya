@@ -22636,7 +22636,7 @@ bool Model::short_snap_admit(const int* ids, size_t n_ids,
     const std::string ctag = kv_store_ctrl_tag(*this);
     size_t best = I.short_snap_.size();
     int64_t best_at = 0;
-    std::vector<uint8_t> buf;
+    hy4::PinnedRestoreBuf buf(hy4::DmaBatch::enabled());
     {
         std::lock_guard<std::mutex> lk(I.short_snap_mu_);
         for (size_t i = 0; i < I.short_snap_.size(); ++i) {
@@ -23207,7 +23207,8 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     }
     uint64_t tail = 0;
     if (ok && (!get(tail) || tail != magic || off != bytes)) ok = false;
-    ok = ok && dma.flush();   // (HY4_DMA_BATCH) fail-closed: no ready state on DMA error
+    const bool dma_ok = dma.flush();   // (HY4_DMA_BATCH) always drain queued copies; fail-closed
+    ok = ok && dma_ok;
     if (ok)
         for (Gpu& gp : I.G) {
             cudaSetDevice(gp.dev);
@@ -24527,7 +24528,8 @@ bool Model::kv_store_restore(const std::string& root, const std::string& rid,
     // 3. Rebuild a slot_save-format buffer, then let slot_load do EVERY write
     //    into the live caches (stream_rows: tags / hi / spill file / VRAM ring).
     //    This is deliberately not a bare VRAM write.
-    std::vector<uint8_t> session((size_t) slot_bytes(N, (int64_t) keep), 0);
+    hy4::PinnedRestoreBuf session(hy4::DmaBatch::enabled());
+    session.resize((size_t) slot_bytes(N, (int64_t) keep), true);
     size_t cur = 0;
     auto put64 = [&](uint64_t v) {
         std::memcpy(session.data() + cur, &v, 8);
