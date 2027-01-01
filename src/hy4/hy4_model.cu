@@ -22497,10 +22497,10 @@ constexpr uint64_t kHy4Slot2Magic = 0x32544f4c53345948ull;  // "HY4SLOT2": + M-R
 int64_t Model::ring_rows() const { return m->ring; }
 
 // (M4 tag contract) current slot's control-tag suffix relative to slot_identity_for(false).
-// cvec/lora/swatail are reserved and emit no bytes until their blocks are ported.
+// Fixed order base + ablate + cvec + lora + swatail: the full ctrl segment (including lora)
+// is required so a live LoRA request matches its own KV-store / SWA / short-snap entries.
 static std::string kv_store_ctrl_tag(const Model& m) {
-    const std::string base = m.slot_identity_for(false);
-    return kv_codec::ablate_tag_of(base, m.slot_identity());
+    return m.ctrl_tag(m.ablating(), m.lora_on_cur());
 }
 
 void Model::set_swa_replay(int64_t lo, int64_t hi) { m->set_swa_replay(lo, hi); }
@@ -22555,7 +22555,9 @@ void Model::short_snap_capture(const int32_t* toks, int64_t pos,
         std::lock_guard<std::mutex> lk(I.short_snap_mu_);
         if (!I.short_snap_ready()) {
             const int tok = short_snap_tok();
-            const size_t stride = slot_bytes(tok, std::min<int64_t>(tok, I.ring), 32);
+            // Identity suffix (ablate / cvec / lora) can grow after the first capture;
+            // leave room so a later LoRA-on request is not silently skipped by buf.size() > stride.
+            const size_t stride = slot_bytes(tok, std::min<int64_t>(tok, I.ring), 32) + 1024;
             void* base = nullptr;
             if (cudaHostAlloc(&base, (size_t) n * stride, cudaHostAllocPortable) != cudaSuccess) {
                 std::fprintf(stderr, "hy4 short snap: pin of %d x %zu MiB failed - ring disabled\n",
@@ -22610,6 +22612,7 @@ bool Model::short_snap_admit(const int* ids, size_t n_ids,
     const std::string ctag = kv_store_ctrl_tag(*this);
     size_t best = I.short_snap_.size();
     int64_t best_at = 0;
+    std::vector<uint8_t> buf;
     {
         std::lock_guard<std::mutex> lk(I.short_snap_mu_);
         for (size_t i = 0; i < I.short_snap_.size(); ++i) {
@@ -22623,19 +22626,47 @@ bool Model::short_snap_admit(const int* ids, size_t n_ids,
             if (s.pics != want_pics || s.spans != want_spans) continue;
             best = i; best_at = s.at;
         }
+        // Select, check `bytes` and copy under ONE lock: a concurrent capture must not
+        // change `bytes` between allocating `buf` and the memcpy (or exceed the stride).
+        if (best != I.short_snap_.size()) {
+            hy4::ShortSnap& s = I.short_snap_[best];
+            if (s.bytes == 0 || s.bytes > I.short_snap_stride_) {
+                s.at = -1; s.bytes = 0;
+                s.pics.clear(); s.spans.clear();
+                best = I.short_snap_.size(); best_at = 0;
+            } else {
+                buf.resize(s.bytes);
+                std::memcpy(buf.data(), s.rows, s.bytes);
+            }
+        }
     }
     if (best == I.short_snap_.size()) return false;
-    std::vector<uint8_t> buf(I.short_snap_[best].bytes);
-    {
+    auto drop_bad = [&]() {
+        // Never re-select a corrupted entry on subsequent requests.
         std::lock_guard<std::mutex> lk(I.short_snap_mu_);
-        std::memcpy(buf.data(), I.short_snap_[best].rows, buf.size());
-    }
+        hy4::ShortSnap& s = I.short_snap_[best];
+        s.at = -1; s.bytes = 0;
+        s.pics.clear(); s.spans.clear();
+    };
+    auto clear_live = [&]() {
+        // slot_load may already have scattered another conversation's rows: discard
+        // the whole live slot so no forward can resume from a poisoned prefix.
+        I.end = 0;
+        I.tokens.clear();
+        I.ring_lo = 0;
+        I.mtp_done = 0;
+        I.mtp_apos = -1;
+        I.mtp_atok = -1;
+        hy4::reset_dfly_slot_cursor(I.df.snap_p0, I.df.snap_T, I.df.tp_snap_nr);
+        std::fill(I.sp_done.begin(), I.sp_done.end(), 0);
+        I.restore_spans({});   // clears imgs, rp_T and every gp.rp
+    };
     // Cheap local sanity before touching any GPU row: head and tail magic must agree.
     uint64_t head = 0, tail = 0;
-    if (buf.size() < 32) return false;
+    if (buf.size() < 32) { drop_bad(); return false; }
     std::memcpy(&head, buf.data(), 8);
     std::memcpy(&tail, buf.data() + buf.size() - 8, 8);
-    if (head != tail || (head != kHy4SlotMagic && head != kHy4Slot2Magic)) return false;
+    if (head != tail || (head != kHy4SlotMagic && head != kHy4Slot2Magic)) { drop_bad(); return false; }
     std::vector<std::pair<int64_t, uint64_t>> want_pics;
     std::vector<hy4::PictureSpan> want_spans;
     for (const auto& p : pics) if (p.first >= 0 && p.first < best_at) want_pics.push_back(p);
@@ -22645,12 +22676,16 @@ bool Model::short_snap_admit(const int* ids, size_t n_ids,
     std::vector<hy4::PictureSpan> got;
     std::string err;
     if (!slot_load(buf.data(), buf.size(), toks, keep, err, &got)) {
-        poisoned = true;   // slot_load may already have scattered rows; caller must reset
+        poisoned = true;   // slot_load already rewrote the live slot
+        drop_bad();
+        clear_live();
         return false;
     }
     if ((int64_t) toks.size() != best_at || got != want_spans ||
         !std::equal(ids, ids + (size_t) best_at, toks.begin())) {
         poisoned = true;   // slot_load already rewrote the live slot
+        drop_bad();
+        clear_live();
         return false;
     }
     {
@@ -23151,6 +23186,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             I.mtp_apos = -1;
             hy4::reset_dfly_slot_cursor(I.df.snap_p0, I.df.snap_T, I.df.tp_snap_nr);
             std::fill(I.sp_done.begin(), I.sp_done.end(), 0);   // (KV spill: the drive's rows are not this one's)
+            I.restore_spans({});   // (pictures / M-RoPE rp state belong to the old slot)
         }
         return false;
     }
@@ -24618,7 +24654,8 @@ void Model::weak_capture(const std::vector<int32_t>& tokens,
 }
 
 size_t Model::weak_admit(const int32_t* ids, size_t n_ids,
-                         const std::vector<std::pair<int64_t, uint64_t>>& pics) {
+                         const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                         const std::vector<hy4::PictureSpan>& spans) {
     if (!kv_store_enabled() || n_ids < 2) return 0;
     Impl& I = *m;
     if (I.weak_by_slot_.size() != (size_t) I.n_seq_ || I.weak_safe_from_.size() != (size_t) I.n_seq_) return 0;
@@ -24630,6 +24667,18 @@ size_t Model::weak_admit(const int32_t* ids, size_t n_ids,
     size_t best = 0;
     for (const Impl::WeakCkpt& w : I.weak_by_slot_[(size_t) s]) {
         if (w.epoch != epoch || w.ctrl_tag != ctag || w.at <= 0 || (size_t) w.at >= n_ids || (size_t) w.at <= best) continue;
+        // A weak checkpoint's M-RoPE spans must agree with its own pics and with the request:
+        // a (start,hash) collision alone must not reuse a different image geometry.
+        if (w.spans.size() != w.pics.size()) continue;
+        bool span_ok = true;
+        for (size_t i = 0; i < w.spans.size(); ++i)
+            if (w.spans[i].start != w.pics[i].first || w.spans[i].hash != w.pics[i].second) { span_ok = false; break; }
+        if (!span_ok) continue;
+        if (!spans.empty()) {
+            std::vector<hy4::PictureSpan> want_spans;
+            for (const auto& sp : spans) if (sp.start >= 0 && (size_t) sp.start < (size_t) w.at) want_spans.push_back(sp);
+            if (w.spans != want_spans) continue;
+        }
         // No latent was copied: the live rings must still hold the window before this
         // point, and the hring row before it must be one this session actually wrote.
         if (!resumable(w.at) || w.at < I.weak_safe_from_[(size_t) s]) continue;

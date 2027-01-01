@@ -342,7 +342,8 @@ public:
                       const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish,
                       const std::vector<hy4::PictureSpan>& spans = {});
     size_t weak_admit(const int32_t* ids, size_t n_ids,
-                      const std::vector<std::pair<int64_t, uint64_t>>& pics);
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                      const std::vector<hy4::PictureSpan>& spans = {});
     /// (M8 opt-in) SWA tail mode B + bounded replay + in-RAM SWA snapshot ring.
     /// MAYA_HY4_KV_SWA_TAIL=2: disk checkpoints carry no SWA tails; a restore
     /// re-prefills [N-REPLAY, N) with indexed layers keeping their disk originals,

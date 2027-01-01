@@ -1056,7 +1056,7 @@ static size_t admit_prefix(hy4::Model& m, const std::vector<int>& ids,
     if (hy4::Model::kv_store_enabled()) {
         std::vector<std::pair<int64_t, uint64_t>> store_pics;
         for (const auto& p : want) store_pics.push_back({p.start, p.hash});
-        const size_t weak = m.weak_admit(ids.data(), ids.size(), store_pics);
+        const size_t weak = m.weak_admit(ids.data(), ids.size(), store_pics, spans_of(m, pics));
         if (weak > from) from = weak;
 
         // 2. the disk catalog.  pick_catalog enforces strict prefix, picture clamp
@@ -2164,9 +2164,12 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
                 from = (size_t) short_from;
                 cs.swa_hi = short_from;   // save floor only; never advance the disk watermark
                 std::fprintf(stderr, "hy4: short snap hit at %lld (in-RAM, skip prefill)\n", (long long) short_from);
-            } else if (poisoned && m.end() == 0) {
+            } else if (poisoned) {
+                // short_snap_admit already discarded the live slot on a post-load
+                // verification failure, so reset unconditionally (not m.end()==0).
                 from = 0;
                 cs.kv_saved = 0;
+                cs.swa_hi = 0;
                 state.clear();
                 held.clear();
             }
